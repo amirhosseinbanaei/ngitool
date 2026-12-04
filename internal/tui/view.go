@@ -100,7 +100,7 @@ func (m Model) mediumListHeight(bodyH int) int {
 // Overview or Routes section.
 func (m Model) emptyState() bool {
 	d := m.data
-	return d != nil && len(d.Routes) == 0 && len(d.Apps) == 0 && len(d.Certs) == 0 && len(d.Accounts) == 0 &&
+	return d != nil && len(d.Routes) == 0 && len(d.Apps) == 0 && len(d.Certs) == 0 && len(d.Domains) == 0 &&
 		(m.section == secOverview || m.section == secRoutes) && m.mode != modeDetail
 }
 
@@ -322,7 +322,6 @@ func (m Model) countBadges(words bool) []string {
 	add(c.detached, t.sym("✖", "x"), "detached", st.errBold)
 	add(c.linesGone, "!", "lines missing", st.warnBold)
 	add(c.expired, t.sym("✖", "x"), "expired", st.errBold)
-	add(c.failing, t.sym("✖", "x"), "DNS failing", st.errBold)
 	add(c.up, t.sym("●", "*"), "up", st.ok)
 	add(c.stale, t.sym("◍", "~"), "stale", st.warn)
 	add(c.expiring, "!", "expiring", st.warn)
@@ -338,7 +337,7 @@ func (m Model) countBadges(words bool) []string {
 func (m Model) compactCounts(w int) string {
 	st, t := m.theme.st, m.theme
 	c := m.counts()
-	errs := c.down + c.detached + c.expired + c.failing
+	errs := c.down + c.detached + c.expired
 	warns := c.linesGone + c.stale + c.expiring
 	build := func(words bool) string {
 		var parts []string
@@ -584,7 +583,7 @@ func (m Model) emptyList(iw int) []string {
 	case secCerts:
 		what, next = "no certificates", "a adds one"
 	case secDNS:
-		what, next = "no DNS accounts", "a adds one"
+		what, next = "no domains", "a adds one — or add a route: its domain is recorded with the DNS it is on"
 	case secEdge:
 		what, next = "no nginx found yet", "scanning runs every minute; R scans now"
 	case secDoctor:
@@ -741,7 +740,7 @@ func (m Model) sectionKeys() []string {
 	case secCerts:
 		return []string{"a add", "u renew", "x remove"}
 	case secDNS:
-		return []string{"a add", "e edit", "u verify", "x remove"}
+		return []string{"a add", "e edit", "x remove"}
 	case secEdge:
 		return []string{"u up", "l logs", "r reload"}
 	case secDoctor:

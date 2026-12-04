@@ -11,6 +11,7 @@ import (
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 )
@@ -21,15 +22,13 @@ type consolidateGroup struct {
 	Instance string   `json:"instance"`
 	Zone     string   `json:"zone"`
 	Trust    string   `json:"trust"`
-	Account  string   `json:"account"`
+	DNS      string   `json:"dns,omitempty"` // the zone's DNS host
 	Cert     string   `json:"certificate,omitempty"`
 	Action   string   `json:"action"` // use, adopt, issue, reissue, blocked
 	Why      string   `json:"why,omitempty"`
 	Names    []string `json:"names,omitempty"`
 	Routes   []string `json:"routes"`
 	hosts    []string
-	acct     *dnsAcct
-	zone     *model.Zone
 }
 
 // consolidatePlan is what `cert consolidate` would do.
@@ -39,53 +38,43 @@ type consolidatePlan struct {
 	Unused []string            `json:"unused"` // per-host certificates no route uses afterwards (instance/name)
 }
 
-func (e *env) planConsolidate(ctx context.Context, st *model.State, zoneFilter string) *consolidatePlan {
+func (e *env) planConsolidate(_ context.Context, st *model.State, zoneFilter string) *consolidatePlan {
 	p := &consolidatePlan{Kept: []string{}, Unused: []string{}}
-	owners := map[string][2]any{} // host's zone key → account, zone
 	groups := map[string]*consolidateGroup{}
 	moved := map[string]bool{}
 	for _, r := range st.Routes {
 		if r.TLS == nil {
 			continue
 		}
-		key := firstNonEmpty(certs.DomainOf(r.Host, st.DomainNames()), r.Host)
-		o, ok := owners[key]
-		if !ok {
-			a, z, err := e.zoneOwner(ctx, st, r.Host, "")
-			if err != nil {
-				p.Kept = append(p.Kept, r.ID+": "+err.Error())
-				continue
-			}
-			o = [2]any{a, z}
-			owners[key] = o
-		}
-		acct, _ := o[0].(*dnsAcct)
-		zone, _ := o[1].(*model.Zone)
-		if zoneFilter != "" && (zone == nil || zone.Name != zoneFilter) && certs.DomainOf(r.Host, []string{zoneFilter}) == "" {
+		zone := zoneOf(st, r.Host)
+		if zoneFilter != "" && zone != zoneFilter && certs.DomainOf(r.Host, []string{zoneFilter}) == "" {
 			continue
 		}
-		if acct == nil || zone == nil {
-			p.Kept = append(p.Kept, r.ID+": no DNS account sees its zone (per-host certificate stays)")
+		if zone == "" {
+			p.Kept = append(p.Kept, r.ID+": no domain (per-host certificate stays)")
 			continue
 		}
-		if d, _ := st.ZoneCertOf(r.TLS.Name); d == zone.Name {
+		if d, _ := st.ZoneCertOf(r.TLS.Name); d == zone {
 			continue // already on its zone certificate
 		}
+		dns := ""
+		if d := st.Domain(zone); d != nil {
+			dns = d.DNS
+		}
 		trust := model.TrustPublic
-		if c := st.Cert(r.Instance, r.TLS.Name); (c != nil && c.Kind == certs.Origin) || (r.DNS == model.DNSProxied && acct.caps().OriginCA) {
+		if c := st.Cert(r.Instance, r.TLS.Name); (c != nil && c.Kind == certs.Origin) || (r.DNS != model.DNSOnly && wantsOrigin(&r, dns)) {
 			trust = model.TrustOrigin
 		}
-		k := r.Instance + "|" + zone.Name + "|" + trust
+		k := r.Instance + "|" + zone + "|" + trust
 		g := groups[k]
 		if g == nil {
-			g = &consolidateGroup{Instance: r.Instance, Zone: zone.Name, Trust: trust, Account: acct.label(), acct: acct, zone: zone}
+			g = &consolidateGroup{Instance: r.Instance, Zone: zone, Trust: trust, DNS: dns}
 			groups[k] = g
 		}
 		g.Routes = append(g.Routes, r.ID)
 		g.hosts = union(g.hosts, r.Names())
 	}
 	for _, g := range groups {
-		h := &certHome{ed: st.EdgeOf(g.Instance)}
 		name := ""
 		if d := st.Domain(g.Zone); d != nil {
 			name = d.Certs.Of(g.Trust)
@@ -109,7 +98,7 @@ func (e *env) planConsolidate(ctx context.Context, st *model.State, zoneFilter s
 			}
 		}
 		if g.Action == "issue" || g.Action == "reissue" {
-			if why := canIssue(g.acct, h, g.Trust); why != "" {
+			if why := canIssue(g.Trust); why != "" {
 				g.Action, g.Why = "blocked", why
 				for _, id := range g.Routes {
 					p.Kept = append(p.Kept, id+": "+why)
@@ -165,8 +154,8 @@ func printConsolidatePlan(p *consolidatePlan, removeOld bool) {
 	}
 	for _, g := range p.Groups {
 		ui.Plain("    " + g.Cert + ui.Muted(" ← ") + strings.Join(g.Routes, ", "))
-		if g.Action == "issue" {
-			ui.Hint(g.Cert + " is issued for " + strings.Join(g.Names, ", ") + " on " + g.Instance + " through DNS account " + g.Account)
+		if g.Action == "issue" || g.Action == "reissue" {
+			ui.Hint(g.Cert + ": an Origin CA certificate for " + strings.Join(g.Names, ", ") + " — you create it in Cloudflare's dashboard and paste it")
 		}
 	}
 	if len(p.Kept) > 0 {
@@ -195,20 +184,17 @@ func certConsolidateCmd(e *env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "consolidate",
 		Short: "move every route of a zone onto its zone certificate (one per zone), then list the per-host ones left unused",
-		Long: "For each zone a DNS account sees: makes sure the zone has its certificate (reused, an existing one\n" +
-			"covering the zone, or issued: Origin CA for routes on an Origin CA certificate or proxied, Let's Encrypt\n" +
-			"DNS-01 otherwise), and re-points every route of the zone to it in one apply per instance. Per-host\n" +
-			"certificates no route uses afterwards are listed; --remove-old deletes them (never one a route still\n" +
-			"names). Zones without a DNS API (manual) keep their per-host certificates. --dry-run prints the plan.",
+		Long: "For each domain: makes sure it has its zone certificate — reused, an existing one covering the zone, or\n" +
+			"(behind Cloudflare's proxy) an Origin CA certificate you create in Cloudflare's dashboard and paste — and\n" +
+			"re-points every route of the zone to it in one apply per instance. A browser-trusted wildcard cannot be\n" +
+			"issued (Let's Encrypt wildcards need DNS-01): import one with cert add --kind custom first, or the hosts\n" +
+			"keep their per-host certificates. Per-host certificates no route uses afterwards are listed;\n" +
+			"--remove-old deletes them (never one a route still names). --dry-run prints the plan.",
 		Example:     "ngitool cert consolidate --dry-run\nngitool cert consolidate --zone example.com --yes\nngitool cert consolidate --remove-old --yes",
 		Annotations: map[string]string{annSynopsis: "consolidate [--zone Z] [--dry-run] [--remove-old]"},
 		Args:        noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
-			if dryRun {
-				e.dnsReadOnly = true
-				defer func() { e.dnsReadOnly = false }()
-			}
 			if zone != "" {
 				z, err := model.NormalizeHost(zone)
 				if err != nil {
@@ -225,7 +211,7 @@ func certConsolidateCmd(e *env) *cobra.Command {
 			if asJSON {
 				run()
 			} else {
-				_ = ui.Task("Working out the zone of every route", func(*ui.TaskCtl) error { run(); return nil })
+				_ = ui.Task("Working out the domain of every route", func(*ui.TaskCtl) error { run(); return nil })
 			}
 			if asJSON && dryRun {
 				return printJSON(p)
@@ -293,7 +279,7 @@ func (e *env) consolidate(cmd *cobra.Command, p *consolidatePlan, removeOld bool
 		}
 		var ready []done
 		for _, g := range byInst[id] {
-			res, why, err := e.zoneCert(ctx, st, h, g.acct, g.zone, g.Trust, g.hosts, false, false)
+			res, why, err := e.zoneCert(ctx, st, h, g.Zone, g.Trust, g.hosts, false, false)
 			if err == nil && res == nil {
 				err = errors.New(why)
 			}
@@ -312,7 +298,11 @@ func (e *env) consolidate(cmd *cobra.Command, p *consolidatePlan, removeOld bool
 		}
 		_, err = e.change(ctx, rep, in, txFlags{}, "cert consolidate", touched, func(next *model.State) error {
 			for _, r := range ready {
-				recordZoneCert(next, r.res, r.g.acct, r.g.zone)
+				dns := r.g.DNS
+				if r.res.Trust == model.TrustOrigin {
+					dns = dnshost.Cloudflare
+				}
+				recordZoneCert(next, r.res, dns)
 				for _, rid := range r.g.Routes {
 					x := next.Route(rid)
 					if x == nil || x.TLS == nil {

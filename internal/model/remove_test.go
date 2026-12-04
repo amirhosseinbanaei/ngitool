@@ -43,7 +43,7 @@ func remState() *State {
 	}
 	add("1", "example.com", "", "example.com", DNSProxied, static("example.com"))
 	add("2", "api.example.com", "", "api.example.com", DNSOnly, app("api", 8000))
-	add("3", "blog.example.com", "", "wild.example.com", DNSSkip, static("shared"))
+	add("3", "blog.example.com", "", "wild.example.com", "", static("shared"))
 	add("4", "shop.example.com", "", "shop.example.com", DNSProxied, app("web", 3000))
 	add("5", "example.com", "/docs", "example.com", "", static("shared"))
 	add("6", "example.com", "/api", "example.com", "", app("api", 8000))
@@ -124,7 +124,7 @@ func TestRemovingADomainKeepsHostsOfAMoreSpecificDomain(t *testing.T) {
 	}
 	eq(t, "extra certs", certNames(p.Extras.Certs), []string{"api.example.com", "example.com", "wild.example.com"})
 	eq(t, "extra www", p.Extras.WWW, []string{"example.com", "shared"})
-	eq(t, "extra dns", p.Extras.DNS, []string{"example.com", "www.example.com", "api.example.com"})
+	eq(t, "extra dns", p.Extras.DNS, []string{"example.com", "www.example.com", "api.example.com", "blog.example.com"})
 	for _, c := range p.Extras.Certs {
 		if c.Name == "spare" {
 			t.Error("certs that were unused already are not offered")

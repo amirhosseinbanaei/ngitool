@@ -12,7 +12,7 @@ type counts struct {
 	apps, running, stopped, detached   int
 	linesGone                          int
 	certs, expiring, expired           int
-	accounts, failing                  int
+	domains, dnsWarn                   int
 }
 
 func (m Model) counts() counts {
@@ -59,10 +59,10 @@ func (m Model) counts() counts {
 			c.expiring++
 		}
 	}
-	c.accounts = len(d.Accounts)
-	for _, a := range d.Accounts {
-		if a.Status == AccountFail {
-			c.failing++
+	c.domains = len(d.Domains)
+	for _, dm := range d.Domains {
+		if dm.Status == DomainWarn {
+			c.dnsWarn++
 		}
 	}
 	return c
@@ -128,13 +128,15 @@ func (m Model) problems() []Problem {
 			out = append(out, Problem{Level: LevelWarn, Text: fmt.Sprintf("certificate %s expires in %d days", c.Name, days), Code: "CERT-02", Fix: "ngitool cert renew " + c.Name, Section: "certs", Key: key})
 		}
 	}
-	for _, a := range d.Accounts {
-		switch a.Status {
-		case AccountFail:
-			out = append(out, Problem{Level: LevelError, Text: "DNS account " + a.Name + " fails: " + a.Detail, Fix: "ngitool dns account edit " + a.Name + " --token-file FILE", Section: "dns", Key: a.Name})
-		case AccountWarn:
-			out = append(out, Problem{Level: LevelWarn, Text: "DNS account " + a.Name + ": " + a.Detail, Fix: "give the token the missing permission (docs/dns-providers.md)", Section: "dns", Key: a.Name})
+	for _, dm := range d.Domains {
+		if dm.Status != DomainWarn {
+			continue
 		}
+		text := "domain " + dm.Name + ": its name servers say " + dm.Detected + ", recorded " + dm.DNS
+		if dm.DNS == "" {
+			text = "domain " + dm.Name + ": DNS host not recorded (NS say " + dm.Detected + ")"
+		}
+		out = append(out, Problem{Level: LevelWarn, Text: text, Fix: "ngitool domain edit " + dm.Name + " --dns-host <host>", Section: "dns", Key: dm.Name})
 	}
 	for _, c := range m.checks {
 		if c.Status == "fail" {
@@ -200,14 +202,14 @@ func (m Model) glance(out []string, w int) []string {
 	out = m.grid(out, w, "Pools", st.text.S(fmt.Sprint(len(d.Pools))), false)
 	out = m.grid(out, w, "Certs", st.text.S(fmt.Sprint(c.certs))+"  "+join(
 		part(c.expiring, "!", "expiring", st.warn), part(c.expired, t.sym("✖", "x"), "expired", st.err)), false)
-	ok := 0
-	for _, a := range d.Accounts {
-		if a.Status == AccountOK {
-			ok++
+	onCF := 0
+	for _, dm := range d.Domains {
+		if dm.DNS == "Cloudflare" {
+			onCF++
 		}
 	}
-	out = m.grid(out, w, "DNS", st.text.S(fmt.Sprint(c.accounts))+"  "+join(
-		part(ok, t.sym("✔", "+"), "verified", st.ok), part(c.failing, t.sym("✖", "x"), "failing", st.err)), false)
+	out = m.grid(out, w, "Domains", st.text.S(fmt.Sprint(c.domains))+"  "+join(
+		part(onCF, t.sym("☁", "c"), "on Cloudflare", st.text), part(c.dnsWarn, "!", "DNS to check", st.warn)), false)
 	front := st.muted.S("none found")
 	if d.FrontDoor != "" {
 		front = d.FrontDoor
@@ -291,7 +293,7 @@ func (m Model) actionFor(k string) (action, string) {
 		case secCerts:
 			return action{args: []string{"cert", "add"}, write: true}, ""
 		case secDNS:
-			return action{args: []string{"dns", "account", "add"}, write: true}, ""
+			return action{args: []string{"domain", "add"}, write: true}, ""
 		case secEdge:
 			return action{args: []string{"edge", "init"}, write: true}, ""
 		}
@@ -362,14 +364,24 @@ func (m Model) actionFor(k string) (action, string) {
 			return action{args: []string{"cert", "renew", cname}, write: true}, ""
 		}
 	case secDNS:
+		recorded := false
+		for _, dm := range d.Domains {
+			if dm.Name == sel() {
+				recorded = dm.Recorded
+			}
+		}
 		switch k {
 		case "e":
-			return action{args: []string{"dns", "account", "edit", sel()}, write: true}, ""
+			if !recorded {
+				return action{args: []string{"domain", "add", sel()}, write: true}, ""
+			}
+			return action{args: []string{"domain", "edit", sel()}, write: true}, ""
 		case "x":
-			return action{args: []string{"dns", "account", "rm", sel()}, write: true, danger: true, title: "Remove DNS account",
-				body: []string{"Remove DNS account " + sel() + "?", "Its token file is deleted; domains it owns are left without one."}}, ""
-		case "u":
-			return action{args: []string{"dns", "account", "verify", sel()}}, ""
+			if !recorded {
+				return none()
+			}
+			return action{args: []string{"domain", "rm", sel()}, write: true, danger: true, title: "Remove domain",
+				body: []string{"Remove domain " + sel() + "?", "ngitool domain rm shows its hosts and certificate first, and asks again. DNS records are not touched."}}, ""
 		}
 	case secEdge:
 		id, isInst := strings.CutPrefix(sel(), "i|")

@@ -20,6 +20,7 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/compose"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
 	"github.com/amirhosseinbanaei/NgiTool/internal/paths"
 	"github.com/amirhosseinbanaei/NgiTool/internal/tui"
@@ -37,7 +38,7 @@ func tuiCmd(e *env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "tui",
 		Short: "the full-screen dashboard (what ngitool with no arguments opens)",
-		Long: "Routes, apps, pools, certificates, DNS accounts, instances and doctor in one screen, refreshed as they\n" +
+		Long: "Routes, apps, pools, certificates, domains (and the DNS each is on), instances and doctor in one screen, refreshed as they\n" +
 			"change. Every action runs the matching ngitool command, with its own wizard, diff and confirm.\n" +
 			"Themes: " + strings.Join(ui.Themes(), ", ") + " (t switches and saves it in ~/.config/ngitool/tui.json).\n" +
 			"Without root it is read-only. Off a terminal it refuses; the commands are the way there.",
@@ -145,7 +146,7 @@ type dashSource struct {
 	rep    *discover.Report
 	scanAt time.Time
 
-	verify map[string]verifyRow
+	detect map[string]dnshost.Result // domain → its NS lookup
 	dnsAt  time.Time
 }
 
@@ -174,15 +175,14 @@ func (s *dashSource) Load(ctx context.Context, want tui.Refresh) (*tui.Data, err
 		return nil, err
 	}
 	if want.DNS {
-		res := map[string]verifyRow{}
-		for _, a := range e.accounts(ctx, st, false) {
-			if a.Kind == "manual" {
-				continue
-			}
-			res[a.label()] = verifyAccount(ctx, a)
+		ds := dashDomainNames(st)
+		found := detectAll(ctx, ds)
+		res := map[string]dnshost.Result{}
+		for i, d := range ds {
+			res[d.Name] = found[i]
 		}
 		s.mu.Lock()
-		s.verify, s.dnsAt = res, time.Now()
+		s.detect, s.dnsAt = res, time.Now()
 		s.mu.Unlock()
 	}
 	s.mu.Lock()
@@ -192,7 +192,7 @@ func (s *dashSource) Load(ctx context.Context, want tui.Refresh) (*tui.Data, err
 			s.rep = r
 		}
 	}
-	ctrs, dockerErr, rep, verify := s.ctrs, s.dockerErr, s.rep, s.verify
+	ctrs, dockerErr, rep, detect := s.ctrs, s.dockerErr, s.rep, s.detect
 	d := &tui.Data{Taken: time.Now(), DockerAt: s.dockerAt, ScanAt: s.scanAt, DNSAt: s.dnsAt}
 	s.mu.Unlock()
 	if dockerErr != nil {
@@ -212,7 +212,7 @@ func (s *dashSource) Load(ctx context.Context, want tui.Refresh) (*tui.Data, err
 	for _, c := range st.Certs {
 		d.Certs = append(d.Certs, dashCert(st, c))
 	}
-	d.Accounts = s.dashAccounts(ctx, st, verify)
+	d.Domains = s.dashDomains(st, detect)
 	if rep != nil {
 		for _, in := range rep.Instances {
 			d.Instances = append(d.Instances, dashInstance(st, &in))
@@ -396,43 +396,61 @@ func dashCert(st *model.State, c model.Cert) tui.Cert {
 	return tc
 }
 
-func (s *dashSource) dashAccounts(ctx context.Context, st *model.State, verify map[string]verifyRow) []tui.Account {
-	var out []tui.Account
-	for _, a := range s.e.accounts(ctx, st, false) {
-		ta := tui.Account{Name: a.label(), Kind: a.Kind, Label: a.Label, Saved: a.implicit == "", Secret: a.Secret, Status: tui.AccountUnknown}
-		if !ta.Saved {
-			ta.Secret = a.implicit
+// dashDomainNames are the recorded domains, then the domains of routes
+// that are not recorded (so every host shows which DNS it is on).
+func dashDomainNames(st *model.State) []model.Domain {
+	out := append([]model.Domain(nil), st.Domains...)
+	seen := map[string]bool{}
+	for _, d := range out {
+		seen[d.Name] = true
+	}
+	for _, r := range st.Routes {
+		z := zoneOf(st, r.Host)
+		if z != "" && !seen[z] {
+			seen[z] = true
+			out = append(out, model.Domain{Name: z})
 		}
-		if v, ok := verify[a.label()]; ok {
-			s.mu.Lock()
-			ta.At = s.dnsAt
-			s.mu.Unlock()
+	}
+	return out
+}
+
+// dashDomains are the DNS section's rows: each domain with the DNS host
+// recorded, what its NS records say (after a lookup), its zone
+// certificates and routes.
+func (s *dashSource) dashDomains(st *model.State, detect map[string]dnshost.Result) []tui.Domain {
+	s.mu.Lock()
+	at := s.dnsAt
+	s.mu.Unlock()
+	var out []tui.Domain
+	for _, d := range dashDomainNames(st) {
+		td := tui.Domain{Name: d.Name, DNS: dnshost.Label(d.DNS), Recorded: st.Domain(d.Name) != nil, Status: tui.DomainUnknown}
+		for _, c := range []string{d.Certs.Origin, d.Certs.Public} {
+			if c != "" {
+				td.Certs = append(td.Certs, c)
+			}
+		}
+		for _, r := range st.Routes {
+			if zoneOf(st, r.Host) != d.Name {
+				continue
+			}
+			td.Routes = append(td.Routes, r.ID)
+			if r.Path == "" && r.DNS == model.DNSProxied {
+				td.Proxied = append(td.Proxied, r.Host)
+			}
+		}
+		if res, ok := detect[d.Name]; ok {
+			td.At, td.NS = at, res.NS
+			td.Detected = dnshost.Label(res.Host)
 			switch {
-			case !v.OK:
-				ta.Status, ta.Detail = tui.AccountFail, ui.Strip(v.Error)
-			case len(v.Missing) > 0:
-				ta.Status, ta.Detail = tui.AccountWarn, ui.Strip(strings.Join(v.Missing, "; "))
+			case res.Err != "":
+				td.Err = res.Err
+			case d.DNS == "" || (d.DNS != res.Host && d.DNS != dnshost.Other):
+				td.Status = tui.DomainWarn
 			default:
-				ta.Status = tui.AccountOK
+				td.Status = tui.DomainOK
 			}
 		}
-		for _, zn := range st.DomainsOf(a.Name) {
-			z := tui.Zone{Name: zn}
-			if d := st.Domain(zn); d != nil {
-				for _, c := range []string{d.Certs.Origin, d.Certs.Public} {
-					if c != "" {
-						z.Certs = append(z.Certs, c)
-					}
-				}
-			}
-			for _, r := range st.Routes {
-				if r.Host == zn || strings.HasSuffix(r.Host, "."+zn) {
-					z.Routes = append(z.Routes, r.ID)
-				}
-			}
-			ta.Zones = append(ta.Zones, z)
-		}
-		out = append(out, ta)
+		out = append(out, td)
 	}
 	return out
 }

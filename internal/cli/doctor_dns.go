@@ -7,63 +7,63 @@ import (
 	"time"
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
-	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 )
 
-// The "DNS & certificates" doctor group (prompt 6).
+// The "DNS & certificates" doctor group.
 const groupDNS = "DNS & certificates"
 
-// checkDNSAccounts verifies every account's token and the scopes its
-// capabilities need (a Cloudflare token without SSL and Certificates
-// cannot make Origin CA certificates).
-func checkDNSAccounts(ctx context.Context, e *env) CheckResult {
+// checkDomains compares each domain's DNS host, as recorded, with the one
+// its public NS records name, and finds routes whose certificate cannot
+// work with how their record is set: an Origin CA certificate is trusted
+// only by Cloudflare's proxy (CERT-03).
+func checkDomains(ctx context.Context, e *env) CheckResult {
 	st, err := model.Load(e.paths)
 	if err != nil {
 		return CheckResult{ui.StatusFail, err.Error(), ""}
 	}
-	accts := e.accounts(ctx, st, false)
-	if len(accts) == 0 {
-		return CheckResult{Status: ui.StatusOK, Detail: "none yet", Fix: ""}
-	}
-	var bad, lacking []string
+	var bad, warn []string
 	fix := ""
-	for _, a := range accts {
-		r := verifyAccount(ctx, a)
+	for _, r := range st.Routes {
+		if r.TLS == nil {
+			continue
+		}
+		c := st.Cert(r.Instance, r.TLS.Name)
+		if c == nil || c.Kind != certs.Origin {
+			continue
+		}
+		d := st.Domain(certs.DomainOf(r.Host, st.DomainNames()))
+		if r.DNS == model.DNSOnly || (d != nil && d.DNS != "" && d.DNS != dnshost.Cloudflare) {
+			bad = append(bad, r.ID+" uses Origin CA but is not behind Cloudflare's proxy")
+			fix = "ngitool route edit " + r.ID + " (a Let's Encrypt certificate), or turn the orange cloud on (CERT-03)"
+		}
+	}
+	for _, d := range st.Domains {
+		res := dnshost.Detect(ctx, d.Name)
 		switch {
-		case !r.OK:
-			bad = append(bad, r.Name+": "+r.Error)
-			fix = "rotate it: ngitool dns account edit " + firstNonEmpty(a.Name, "<name>") + " --token-file FILE"
-		case len(r.Missing) > 0:
-			lacking = append(lacking, r.Name+" lacks "+strings.Join(r.Missing, "; "))
+		case res.Err != "":
+			warn = append(warn, d.Name+": "+res.Err)
+		case d.DNS == "":
+			warn = append(warn, d.Name+" has no DNS host recorded (its NS: "+dnshost.Label(res.Host)+")")
+			if fix == "" {
+				fix = "ngitool domain edit " + d.Name + " --dns " + res.Host
+			}
+		case res.Host != d.DNS:
+			warn = append(warn, d.Name+" is recorded on "+dnshost.Label(d.DNS)+" but its NS records are "+dnshost.Label(res.Host)+" ("+strings.Join(res.NS, ", ")+")")
+			if fix == "" {
+				fix = "ngitool domain edit " + d.Name + " --dns " + res.Host
+			}
 		}
 	}
 	switch {
 	case len(bad) > 0:
-		return CheckResult{ui.StatusFail, strings.Join(append(bad, lacking...), " · "), fix}
-	case len(lacking) > 0:
-		return CheckResult{ui.StatusWarn, strings.Join(lacking, " · "), "give the token the missing permission in the provider's dashboard (docs/dns-providers.md)"}
+		return CheckResult{ui.StatusFail, strings.Join(append(bad, warn...), " · "), fix}
+	case len(warn) > 0:
+		return CheckResult{ui.StatusWarn, strings.Join(warn, " · "), fix}
 	}
-	return CheckResult{Status: ui.StatusOK, Detail: strconv.Itoa(len(accts)) + " " + either(len(accts), "account", "accounts") + " verified"}
-}
-
-// checkZoneOwners finds domains no saved account owns.
-func checkZoneOwners(_ context.Context, e *env) CheckResult {
-	st, err := model.Load(e.paths)
-	if err != nil {
-		return CheckResult{ui.StatusFail, err.Error(), ""}
-	}
-	var none []string
-	for _, d := range st.Domains {
-		if d.Account == "" || st.DNSAccount(d.Account) == nil {
-			none = append(none, d.Name)
-		}
-	}
-	if len(none) > 0 {
-		return CheckResult{ui.StatusWarn, strings.Join(none, ", ") + " without a DNS account", "ngitool domain edit <zone> --account NAME (ngitool dns zones shows who sees what)"}
-	}
-	return CheckResult{Status: ui.StatusOK, Detail: strconv.Itoa(len(st.Domains)) + " " + either(len(st.Domains), "domain", "domains") + " with an account"}
+	return CheckResult{Status: ui.StatusOK, Detail: strconv.Itoa(len(st.Domains)) + " " + either(len(st.Domains), "domain", "domains") + " on the DNS host recorded for " + either(len(st.Domains), "it", "them")}
 }
 
 // checkZoneCertUse finds routes whose zone has a zone certificate on
@@ -123,23 +123,4 @@ func checkCertExpiry(_ context.Context, e *env) CheckResult {
 		return CheckResult{ui.StatusWarn, "within 21 days: " + strings.Join(soon, ", "), "ngitool cert renew (certbot also tries every 12h; see why it did not: ngitool certbot certificates) (CERT-02)"}
 	}
 	return CheckResult{Status: ui.StatusOK, Detail: strconv.Itoa(len(st.Certs)) + " " + either(len(st.Certs), "certificate", "certificates") + ", none expiring within 21 days"}
-}
-
-// checkSecretsMount: edge stacks whose certbot still mounts only
-// cloudflare.ini (EDGE-07).
-func checkSecretsMount(_ context.Context, e *env) CheckResult {
-	st, err := model.Load(e.paths)
-	if err != nil {
-		return CheckResult{ui.StatusFail, err.Error(), ""}
-	}
-	var old []string
-	for _, ed := range st.Edges {
-		if edge.SecretsMount(ed.Dir) == "file" {
-			old = append(old, ed.Dir)
-		}
-	}
-	if len(old) > 0 {
-		return CheckResult{ui.StatusWarn, "certbot mounts only secrets/cloudflare.ini in " + strings.Join(old, ", "), "ngitool edge up --dir " + old[0] + " (EDGE-07)"}
-	}
-	return CheckResult{Status: ui.StatusOK, Detail: strconv.Itoa(len(st.Edges)) + " edge " + either(len(st.Edges), "stack", "stacks") + " on the secrets/ mount"}
 }

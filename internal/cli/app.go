@@ -41,9 +41,6 @@ type env struct {
 	memo    scanMemo         // one scan shared by everything in this run
 	fixed   *discover.Report // tests: every scan returns this
 	bin     *compose.Bin     // docker compose, found once per run
-	dnsMemo *dnsMemo         // edge stack tokens already offered as accounts
-	// dnsReadOnly: a dry run — accounts are not adopted, zones not cached.
-	dnsReadOnly bool
 }
 
 // ExitError ends the run with Code; Msg is printed unless empty.
@@ -167,7 +164,6 @@ var commands = []func(*env) *cobra.Command{
 	certCmd,
 	certbotCmd,
 	domainCmd,
-	dnsCmd,
 	diffCmd,
 	applyCmd,
 	rollbackCmd,

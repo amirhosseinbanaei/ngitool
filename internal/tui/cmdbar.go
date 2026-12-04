@@ -25,11 +25,11 @@ func commandList() []command {
 		{"apps", "", "section 3: linked compose projects"},
 		{"pools", "", "section 4: pools and members"},
 		{"certs", "", "section 5: certificates and days left"},
-		{"dns", "", "section 6: DNS accounts and zones"},
+		{"dns", "", "section 6: domains and the DNS each is on"},
 		{"edge", "", "section 7: edge stacks and every nginx"},
 		{"doctor", "", "section 8: run every check"},
 		{"check", "", "probe every route now"},
-		{"add", "", "add here: route, app link, member, cert, DNS account"},
+		{"add", "", "add here: route, app link, member, cert, domain"},
 		{"edit", "", "edit the selection"},
 		{"rm", "", "remove the selection (asks first)"},
 		{"up", "", "app up / edge up / route enable"},
@@ -41,7 +41,7 @@ func commandList() []command {
 		{"enable", "", "serve the selected route again"},
 		{"disable", "", "stop serving the selected route"},
 		{"renew", "", "renew the selected certificate"},
-		{"verify", "", "verify DNS account tokens"},
+		{"lookup", "", "look up every domain's name servers now"},
 		{"reload", "", "nginx -t, then reload (the selection's instance)"},
 		{"scan", "", "scan for nginx now"},
 		{"run", "<ngitool args>", "run any ngitool command"},
@@ -425,13 +425,9 @@ func (m Model) run(p parsed) (Model, tea.Cmd, error) {
 		m.closeBar()
 		next, cmd := m.launch(action{args: args, write: true})
 		return next.(Model), cmd, nil
-	case "verify":
-		args := []string{"dns", "account", "verify"}
-		if it := m.selected(); m.section == secDNS && it != nil {
-			args = append(args, it.key)
-		}
+	case "lookup":
 		m.closeBar()
-		return m, tea.Batch(m.exec(args), m.startLoad(loadDNS, Refresh{DNS: true})), nil
+		return m, tea.Batch(m.startLoad(loadDNS, Refresh{DNS: true}), m.showToast("looking up name servers", toastInfo)), nil
 	case "scan":
 		m.closeBar()
 		return m, tea.Batch(m.startLoad(loadScan, Refresh{Scan: true, Fresh: true}), m.showToast("scanning", toastInfo)), nil

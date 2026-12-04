@@ -447,8 +447,8 @@ func TestStateSchema2GetsAppsAndCerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := Load(p)
-	if err != nil || st.Schema != 6 || st.Apps == nil || st.Certs == nil || st.Domains == nil || st.Edges == nil || st.DNSAccounts == nil {
-		t.Fatalf("2 → 6: %+v %v", st, err)
+	if err != nil || st.Schema != 7 || st.Apps == nil || st.Certs == nil || st.Domains == nil || st.Edges == nil {
+		t.Fatalf("2 → 7: %+v %v", st, err)
 	}
 	st.Apps = append(st.Apps, compose.App{Name: "shop", Attached: map[string]compose.Attach{"web": {Network: "edge", Keys: []string{"default"}}}})
 	c := st.Clone()
@@ -552,11 +552,8 @@ func TestSchema4StateMigratesTo5AndKeepsEveryRoutesTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := Load(p)
-	if err != nil || st.Schema != 6 || st.DNSAccounts == nil {
-		t.Fatalf("4 → 5: %v %+v", err, st)
-	}
-	if len(st.DNSAccounts) != 0 {
-		t.Error("the migration never makes accounts (no secrets are read)")
+	if err != nil || st.Schema != 7 {
+		t.Fatalf("4 → 7: %v %+v", err, st)
 	}
 	want := map[string]string{"app.example.com": "app.example.com", "api.example.com": "api.example.com", "shop.example.com": "shop.example.com", "blog.example.org": "blog.example.org"}
 	for id, cert := range want {
@@ -569,7 +566,7 @@ func TestSchema4StateMigratesTo5AndKeepsEveryRoutesTLS(t *testing.T) {
 		t.Error("AOP kept")
 	}
 	d := st.Domain("example.com")
-	if d == nil || d.Zone == nil || d.Account != "" || d.Certs != (ZoneCerts{}) || d.Cert != "app.example.com" {
+	if d == nil || d.DNS != "cloudflare" || d.Certs != (ZoneCerts{}) || d.Cert != "app.example.com" {
 		t.Errorf("domain: %+v", d)
 	}
 	if err := Save(p, st); err != nil {
@@ -580,7 +577,7 @@ func TestSchema4StateMigratesTo5AndKeepsEveryRoutesTLS(t *testing.T) {
 		t.Errorf("the schema 4 original is kept once as .schema-4.bak: %v", err)
 	}
 	b, _ := os.ReadFile(p.State)
-	if !strings.Contains(string(b), `"schema": 6`) || !strings.Contains(string(b), `"dnsAccounts": []`) || strings.Contains(string(b), `"certs": {}`) {
+	if !strings.Contains(string(b), `"schema": 7`) || strings.Contains(string(b), `dnsAccounts`) || strings.Contains(string(b), `"zone"`) || strings.Contains(string(b), `"certs": {}`) {
 		t.Errorf("saved:\n%s", b)
 	}
 	again, err := Load(p)
@@ -621,5 +618,45 @@ func TestStateSchema5KeepsTheOverrideAsLegacy(t *testing.T) {
 	b, _ := os.ReadFile(p.State)
 	if strings.Contains(string(b), "overridePath") || !strings.Contains(string(b), `"legacyOverride": "/var/lib/ngitool/overrides/shop.yaml"`) {
 		t.Errorf("saved:\n%s", b)
+	}
+}
+
+// 6 → 7: DNS accounts go; each domain keeps its certificates and names
+// the DNS host its account was at.
+func TestStateSchema6DropsDNSAccounts(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NGITOOL_ROOT", dir)
+	p := paths.Get()
+	if err := os.MkdirAll(filepath.Dir(p.State), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	doc := `{"schema":6,"instances":[],"pools":[],"routes":[],"apps":[],"certs":[],"edges":[],
+"dnsAccounts":[{"name":"cf","kind":"cloudflare","secret":"/etc/ngitool/dns/cf.json"},{"name":"hz","kind":"hetzner","secret":"x"},{"name":"reg","kind":"manual","secret":""}],
+"domains":[{"name":"a.com","account":"cf","zone":{"id":"z1","name":"a.com"},"certs":{"origin":"a.com-zone-origin"}},
+{"name":"b.com","account":"hz","zone":{"id":"9","name":"b.com"}},{"name":"c.com","account":"reg"},{"name":"d.com"}]}`
+	if err := os.WriteFile(p.State, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(p)
+	if err != nil || st.Schema != 7 {
+		t.Fatalf("6 → 7: %v", err)
+	}
+	want := map[string]string{"a.com": "cloudflare", "b.com": "hetzner", "c.com": "other", "d.com": ""}
+	for n, dns := range want {
+		if d := st.Domain(n); d == nil || d.DNS != dns {
+			t.Errorf("%s: %+v, want dns %q", n, d, dns)
+		}
+	}
+	if st.Domain("a.com").Certs.Origin != "a.com-zone-origin" {
+		t.Error("zone certificates are kept")
+	}
+	if err := Save(p, st); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p.State)
+	for _, gone := range []string{"dnsAccounts", `"account"`, `"zone"`, "secret"} {
+		if strings.Contains(string(b), gone) {
+			t.Errorf("%s is still in state.json", gone)
+		}
 	}
 }

@@ -3,76 +3,116 @@ package cli
 import (
 	"encoding/json"
 	"os"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
-	"github.com/amirhosseinbanaei/NgiTool/internal/state"
 )
 
-func TestRoutesOfAZoneShareOneZoneCertificate(t *testing.T) {
-	e, buf, _, _ := routeWorld(t)
-	cf := newFakeCF(t, map[string][]string{"cf-tok": {"example.com"}})
-	for _, h := range []string{"a.example.com", "b.example.com", "x.y.example.com"} {
-		cf.records["cf-tok"] = append(cf.records["cf-tok"], map[string]any{"id": "r-" + h, "type": "A", "name": h, "content": "203.0.113.10", "proxied": true})
+// originFiles writes a certificate and key for names, standing in for an
+// Origin CA certificate saved from Cloudflare's dashboard.
+func originFiles(t *testing.T, names ...string) (string, string) {
+	t.Helper()
+	chain, key, err := certs.SelfSignedPair(names, 365, time.Now())
+	if err != nil {
+		t.Fatal(err)
 	}
-	run(t, e, buf, ExitOK, "dns", "account", "add", "--kind", "cloudflare", "--name", "cf", "--token-file", tokenFileFor(t, "cf-tok"))
-	run(t, e, buf, ExitOK, "instance", "adopt", "ctr:front", "--yes")
+	dir := t.TempDir()
+	c, k := filepath.Join(dir, "origin.pem"), filepath.Join(dir, "origin.key")
+	if err := os.WriteFile(c, chain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(k, key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return c, k
+}
 
-	out := run(t, e, buf, ExitOK, "route", "add", "a.example.com", "--to", "container:web-1:3000", "--yes")
-	if cf.originCalls() != 1 || strings.Join(cf.origin[0], ",") != "example.com,*.example.com" {
-		t.Fatalf("the first host issues the zone certificate: %v\n%s", cf.origin, out)
+func TestOriginImportBecomesTheZoneCertificate(t *testing.T) {
+	e, buf, _, _ := routeWorld(t)
+	run(t, e, buf, ExitOK, "instance", "adopt", "ctr:front", "--yes")
+	cf, key := originFiles(t, "example.com", "*.example.com")
+
+	out := run(t, e, buf, ExitOK, "route", "add", "a.example.com", "--to", "container:web-1:3000", "--dns-host", "cloudflare", "--dns", "proxied",
+		"--issue", "origin", "--cert-file", cf, "--key-file", key, "--yes")
+	st, _ := model.Load(e.paths)
+	d := st.Domain("example.com")
+	if d == nil || d.DNS != "cloudflare" || d.Certs.Origin != "example.com-zone-origin" {
+		t.Fatalf("the domain is recorded on Cloudflare with its zone certificate: %+v\n%s", d, out)
 	}
+	if r := st.Route("a.example.com"); r == nil || r.TLS == nil || r.TLS.Name != "example.com-zone-origin" || r.DNS != model.DNSProxied {
+		t.Fatalf("a.example.com: %+v", r)
+	}
+	if !strings.Contains(out, "NgiTool does not change DNS") {
+		t.Errorf("the record to make is named:\n%s", out)
+	}
+
+	// The next host of the zone reuses it: no flags, the domain's record says Cloudflare.
 	out = run(t, e, buf, ExitOK, "route", "add", "b.example.com", "--to", "container:web-2:3000", "--yes")
-	if cf.originCalls() != 1 {
-		t.Fatalf("the second host reuses it, no issuance: %v\n%s", cf.origin, out)
-	}
 	if !strings.Contains(out, "example.com-zone-origin") {
 		t.Errorf("one line names the reused certificate:\n%s", out)
 	}
+	st, _ = model.Load(e.paths)
+	if r := st.Route("b.example.com"); r == nil || r.TLS == nil || r.TLS.Name != "example.com-zone-origin" {
+		t.Fatalf("b.example.com: %+v", r)
+	}
+	if len(st.Certs) != 1 {
+		t.Errorf("still one certificate: %+v", st.Certs)
+	}
+
+	// Two levels down the wildcard does not cover it: off a terminal, HTTP only.
+	run(t, e, buf, ExitOK, "route", "add", "x.y.example.com", "--to", "container:web-1:3000", "--yes")
+	st, _ = model.Load(e.paths)
+	if r := st.Route("x.y.example.com"); r == nil || r.TLS != nil {
+		t.Errorf("x.y.example.com is not covered: %+v", r)
+	}
+
+	// Another DNS host: recorded, no Origin CA, proxied refused.
+	out = run(t, e, buf, ExitOK, "route", "add", "shop.example.org", "--to", "container:web-2:3000", "--dns-host", "hetzner", "--yes")
+	if !strings.Contains(out, "in Hetzner") {
+		t.Errorf("the reminder names the DNS host:\n%s", out)
+	}
+	st, _ = model.Load(e.paths)
+	if d := st.Domain("example.org"); d == nil || d.DNS != "hetzner" {
+		t.Errorf("example.org recorded on Hetzner: %+v", d)
+	}
+	run(t, e, buf, ExitUsage, "route", "add", "api.example.org", "--to", "container:web-1:3000", "--dns", "proxied", "--yes")
+	run(t, e, buf, ExitUsage, "route", "add", "api.example.org", "--to", "container:web-1:3000", "--dns-host", "nope", "--yes")
+	run(t, e, buf, ExitUsage, "route", "add", "api.example.org", "--to", "container:web-1:3000", "--issue", "origin", "--yes")
+}
+
+func TestDomainAddDetectsTheDNSHost(t *testing.T) {
+	e, buf := sandbox(t)
+	fakeNS(t, map[string][]string{"example.com": {"ada.ns.cloudflare.com", "bob.ns.cloudflare.com"}, "example.net": {"ns1.digitalocean.com"}, "example.org": {"hydrogen.ns.hetzner.com"}})
+	run(t, e, buf, ExitOK, "domain", "add", "example.com")
+	run(t, e, buf, ExitOK, "dns", "add", "example.net")
+	run(t, e, buf, ExitOK, "domain", "add", "example.org", "--dns-host", "hetzner")
+	run(t, e, buf, ExitUsage, "domain", "add", "example.io", "--issue", "public")
 	st, _ := model.Load(e.paths)
-	d := st.Domain("example.com")
-	if d == nil || d.Account != "cf" || d.Certs.Origin != "example.com-zone-origin" {
-		t.Fatalf("the domain points at its zone certificate: %+v", d)
-	}
-	for _, id := range []string{"a.example.com", "b.example.com"} {
-		if r := st.Route(id); r == nil || r.TLS == nil || r.TLS.Name != "example.com-zone-origin" {
-			t.Fatalf("%s: %+v", id, r)
+	for name, want := range map[string]string{"example.com": "cloudflare", "example.net": "digitalocean", "example.org": "hetzner"} {
+		if d := st.Domain(name); d == nil || d.DNS != want {
+			t.Errorf("%s: %+v, want %s", name, d, want)
 		}
 	}
-
-	// Two levels down: *.example.com does not cover it; the zone certificate
-	// is reissued with *.y.example.com and every route follows.
-	out = run(t, e, buf, ExitOK, "route", "add", "x.y.example.com", "--to", "container:web-1:3000", "--yes")
-	if cf.originCalls() != 2 || strings.Join(cf.origin[1], ",") != "example.com,*.example.com,*.y.example.com" {
-		t.Fatalf("one reissue with *.y.example.com: %v\n%s", cf.origin, out)
-	}
-	st, _ = model.Load(e.paths)
-	if n := len(st.Certs); n != 1 {
-		t.Errorf("still one certificate: %d", n)
-	}
-	for _, id := range []string{"a.example.com", "b.example.com", "x.y.example.com"} {
-		r := st.Route(id)
-		if r == nil || r.TLS == nil || r.TLS.Name != "example.com-zone-origin" || !model.Covers(r.TLS.Names, "x.y.example.com") {
-			t.Errorf("%s re-pointed at the reissued certificate: %+v", id, r.TLS)
+	run(t, e, buf, ExitOK, "domain", "edit", "example.org", "--dns-host", "cloudflare")
+	out := run(t, e, buf, ExitOK, "--no-color", "domain", "ls")
+	for _, want := range []string{"example.com", "ada.ns.cloudflare.com", "DigitalOcean", "NS now say"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("domain ls lacks %q:\n%s", want, out)
 		}
 	}
-
-	// --issue still makes a dedicated certificate; --cert still wins.
-	run(t, e, buf, ExitOK, "route", "add", "c.example.com", "--to", "container:web-2:3000", "--issue", "self-signed", "--yes")
-	st, _ = model.Load(e.paths)
-	if r := st.Route("c.example.com"); r.TLS == nil || r.TLS.Name != "c.example.com" {
-		t.Errorf("--issue: %+v", r.TLS)
-	}
-	if cf.originCalls() != 2 {
-		t.Error("--issue does not touch the zone certificate")
+	out = run(t, e, buf, ExitOK, "domain", "ls", "--json")
+	var rows []domainRow
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 3 || rows[0].Detected.Host != "cloudflare" {
+		t.Fatalf("domain ls --json: %v\n%s", err, out)
 	}
 }
 
 func TestConsolidateDryRunChangesNothing(t *testing.T) {
 	e, buf := sandbox(t)
-	newFakeCF(t, map[string][]string{"cf-tok": {"example.com"}})
 	fixture, err := os.ReadFile("../model/testdata/state-schema4.json")
 	if err != nil {
 		t.Fatal(err)
@@ -81,55 +121,45 @@ func TestConsolidateDryRunChangesNothing(t *testing.T) {
 	if err := os.WriteFile(e.paths.State, fixture, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	run(t, e, buf, ExitOK, "dns", "account", "add", "--kind", "cloudflare", "--name", "cf", "--token-file", tokenFileFor(t, "cf-tok"))
 	before, _ := os.ReadFile(e.paths.State)
-	if !strings.Contains(string(before), `"schema": `+strconv.Itoa(state.StateSchema)) {
-		t.Fatal("the account add saved the current schema")
-	}
-
 	out := run(t, e, buf, ExitOK, "--no-color", "cert", "consolidate", "--dry-run")
-	after, _ := os.ReadFile(e.paths.State)
-	if string(after) != string(before) {
+	if after, _ := os.ReadFile(e.paths.State); string(after) != string(before) {
 		t.Fatalf("--dry-run changed state.json")
 	}
-	for _, want := range []string{"example.com-zone-origin", "3 routes", "app.example.com, api.example.com, shop.example.com",
-		"blog.example.org: no DNS account sees its zone", "edge:/opt/example/edge/app.example.com", "dry run — nothing was changed"} {
+	for _, want := range []string{"app.example.com: an Origin CA certificate is pasted on a terminal",
+		"blog.example.org: a browser-trusted wildcard needs Let's Encrypt DNS-01", "dry run — nothing was changed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("plan lacks %q:\n%s", want, out)
 		}
 	}
 	out = run(t, e, buf, ExitOK, "cert", "consolidate", "--dry-run", "--json")
 	var p consolidatePlan
-	if err := json.Unmarshal([]byte(out), &p); err != nil || len(p.Groups) != 1 || p.Groups[0].Action != "issue" || p.Groups[0].Trust != "origin" || len(p.Unused) != 3 {
+	if err := json.Unmarshal([]byte(out), &p); err != nil || len(p.Groups) != 0 || len(p.Kept) != 4 {
 		t.Fatalf("plan JSON: %v\n%s", err, out)
-	}
-	if after, _ := os.ReadFile(e.paths.State); string(after) != string(before) {
-		t.Fatal("--dry-run --json changed state.json")
 	}
 }
 
 func TestConsolidateMovesRoutesAndRemovesOldCerts(t *testing.T) {
 	e, buf, _, _ := routeWorld(t)
-	cf := newFakeCF(t, map[string][]string{"cf-tok": {"example.com"}})
-	run(t, e, buf, ExitOK, "dns", "account", "add", "--kind", "cloudflare", "--name", "cf", "--token-file", tokenFileFor(t, "cf-tok"))
 	run(t, e, buf, ExitOK, "instance", "adopt", "ctr:front", "--yes")
 	for _, h := range []string{"a.example.com", "b.example.com"} {
-		run(t, e, buf, ExitOK, "route", "add", h, "--to", "container:web-1:3000", "--issue", "origin", "--dns", "skip", "--yes")
+		cf, key := originFiles(t, h)
+		run(t, e, buf, ExitOK, "route", "add", h, "--to", "container:web-1:3000", "--dns-host", "cloudflare", "--dns", "proxied",
+			"--issue", "origin", "--cert-file", cf, "--key-file", key, "--yes")
 	}
 	st, _ := model.Load(e.paths)
-	if len(st.Certs) != 2 || cf.originCalls() != 2 {
-		t.Fatalf("two per-host certificates first: %d certs, %d calls", len(st.Certs), cf.originCalls())
+	if len(st.Certs) != 2 {
+		t.Fatalf("two per-host certificates first: %+v", st.Certs)
 	}
 	old := st.Cert("ctr:front", "a.example.com").HostCert
 
+	cf, key := originFiles(t, "example.com", "*.example.com")
+	run(t, e, buf, ExitOK, "domain", "add", "example.com", "--issue", "origin", "--cert-file", cf, "--key-file", key, "--instance", "ctr:front", "--yes")
 	out := run(t, e, buf, ExitOK, "cert", "consolidate", "--remove-old", "--yes")
-	if cf.originCalls() != 3 {
-		t.Fatalf("one zone certificate issued: %d\n%s", cf.originCalls(), out)
-	}
 	st, _ = model.Load(e.paths)
 	for _, id := range []string{"a.example.com", "b.example.com"} {
 		if r := st.Route(id); r.TLS == nil || r.TLS.Name != "example.com-zone-origin" {
-			t.Errorf("%s: %+v", id, r.TLS)
+			t.Errorf("%s: %+v\n%s", id, r.TLS, out)
 		}
 	}
 	if len(st.Certs) != 1 || st.Domain("example.com").Certs.Origin != "example.com-zone-origin" {

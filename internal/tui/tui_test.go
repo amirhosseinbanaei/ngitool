@@ -76,13 +76,13 @@ func fixture() *Data {
 			{Name: "status.example.org", Instance: edge, Kind: "self-signed", Issuer: "status.example.org", Names: []string{"status.example.org"},
 				NotAfter: t0.Add(-3 * 24 * time.Hour)},
 		},
-		Accounts: []Account{
-			{Name: "cf-main", Kind: "cloudflare", Label: "main zones", Saved: true, Secret: "/etc/ngitool/dns/cf-main.json", Status: AccountOK, At: t0.Add(-time.Minute),
-				Zones: []Zone{{Name: "example.com", Routes: []string{"example.com", "api.example.com"}}}},
-			{Name: "cf-side", Kind: "cloudflare", Saved: true, Secret: "/etc/ngitool/dns/cf-side.json", Status: AccountWarn,
-				Detail: "no zone is visible to this token", Zones: []Zone{{Name: "example.org"}}},
-			{Name: "do-main", Kind: "digitalocean", Saved: true, Secret: "/etc/ngitool/dns/do-main.json", Status: AccountFail,
-				Detail: "DigitalOcean: Unable to authenticate you", Zones: []Zone{{Name: "example.net", Routes: []string{"grafana.example.net"}}}},
+		Domains: []Domain{
+			{Name: "example.com", DNS: "Cloudflare", Detected: "Cloudflare", NS: []string{"ada.ns.cloudflare.com", "bob.ns.cloudflare.com"}, Recorded: true,
+				Status: DomainOK, At: t0.Add(-time.Minute), Certs: []string{"example.com-zone-origin"}, Routes: []string{"example.com", "api.example.com"},
+				Proxied: []string{"example.com", "api.example.com"}},
+			{Name: "example.net", DNS: "Cloudflare", Detected: "DigitalOcean", NS: []string{"ns1.digitalocean.com"}, Recorded: true, Status: DomainWarn,
+				At: t0.Add(-time.Minute), Routes: []string{"grafana.example.net"}},
+			{Name: "example.org", Recorded: false, Status: DomainUnknown, Err: "DNS lookup timed out", Routes: []string{"status.example.org"}},
 		},
 		Instances: []Instance{
 			{ID: edge, Kind: "edge", State: "running", Version: "nginx/1.29.3", FrontDoor: true, Adopted: true, Layout: "edge", Routes: 6, Edge: "/srv/edge", Conf: "/etc/nginx/edge/nginx.conf"},
@@ -577,7 +577,7 @@ func TestActions(t *testing.T) {
 		t.Fatalf("x ran %v", r.args[9])
 	}
 	m = press(m, "6", "x", "y", "5", "x", "y")
-	if strings.Join(r.args[10], " ") != "dns account rm cf-main" || strings.Join(r.args[11], " ") != "cert rm example.com-zone-origin" {
+	if strings.Join(r.args[10], " ") != "domain rm example.com" || strings.Join(r.args[11], " ") != "cert rm example.com-zone-origin" {
 		t.Fatalf("dns, cert rm ran %v", r.args[10:])
 	}
 	m = press(m, "2", "r")

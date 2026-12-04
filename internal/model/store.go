@@ -39,8 +39,5 @@ func Save(p paths.Paths, st *State) error {
 	if st.Edges == nil {
 		st.Edges = []Edge{}
 	}
-	if st.DNSAccounts == nil {
-		st.DNSAccounts = []DNSAccount{}
-	}
 	return state.StateStore(p).Save(st)
 }

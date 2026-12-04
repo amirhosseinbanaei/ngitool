@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/paths"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 	"github.com/amirhosseinbanaei/NgiTool/internal/version"
@@ -24,17 +26,28 @@ func sandbox(t *testing.T) (*env, *bytes.Buffer) {
 	t.Setenv(paths.EnvRoot, filepath.Join(dir, "root"))
 	t.Setenv(paths.EnvPrefix, filepath.Join(dir, "prefix"))
 	t.Setenv(EnvNoCheck, "1")
-	// Tests never reach a real DNS provider: no ambient token, and every
-	// driver points at a closed port unless a test starts a fake.
-	t.Setenv("CLOUDFLARE_API_TOKEN", "")
-	for _, k := range []string{"NGITOOL_DNS_CLOUDFLARE_URL", "NGITOOL_DNS_DIGITALOCEAN_URL", "NGITOOL_DNS_HETZNER_URL"} {
-		t.Setenv(k, "http://127.0.0.1:9")
-	}
+	// Tests never look up real NS records: every domain's DNS host is
+	// unknown unless a test sets fakeNS.
+	fakeNS(t, nil)
 	var buf bytes.Buffer
 	prevOut, prevErr := ui.Out, ui.Errw
 	ui.Out, ui.Errw = &buf, &buf
 	t.Cleanup(func() { ui.Out, ui.Errw = prevOut, prevErr })
 	return &env{paths: paths.Get()}, &buf
+}
+
+// fakeNS answers NS lookups from ns (domain → name servers); anything
+// else has no NS records.
+func fakeNS(t *testing.T, ns map[string][]string) {
+	t.Helper()
+	prev := dnshost.LookupNS
+	dnshost.LookupNS = func(_ context.Context, name string) ([]string, error) {
+		if v, ok := ns[name]; ok {
+			return v, nil
+		}
+		return nil, errors.New("no NS records (test)")
+	}
+	t.Cleanup(func() { dnshost.LookupNS = prev })
 }
 
 func execute(t *testing.T, e *env, args ...string) (error, int) {

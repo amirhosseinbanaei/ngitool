@@ -3,6 +3,61 @@
 All notable changes to NgiTool. Versions follow [semantic versioning](https://semver.org);
 `ngitool update` installs them from GitHub Releases.
 
+## v1.0.0-test.4 — 2026-12-04
+
+NgiTool no longer needs, or keeps, any DNS credentials. You create DNS
+records yourself; NgiTool tells you which ones, and reads each domain's
+public NS records to know which DNS it is on.
+
+### Added
+
+- **Which DNS is a domain on?** `route add` asks once per domain, with the
+  DNS host its NS records name already selected (Cloudflare, DigitalOcean,
+  Hetzner, Route 53, Google, Azure, GoDaddy, Namecheap, Porkbun, OVHcloud,
+  Vercel, Linode, Vultr, ArvanCloud or another), and records it.
+  `--dns-host` answers it off a terminal; on Cloudflare `--dns proxied` or
+  `--dns dns-only` says how you set the record.
+- **Cloudflare Origin CA without a token.** Choosing Origin CA prints the
+  steps in Cloudflare's dashboard and asks you to paste the certificate and
+  its key (or a file path for each); `--cert-file`/`--key-file` do the same
+  off a terminal. A certificate for `example.com` + `*.example.com` becomes
+  the domain's zone certificate and every later subdomain reuses it.
+- `domain add` detects the DNS host (`--dns-host` to name it) and can
+  import the Origin CA certificate (`--issue origin`); `domain edit
+  --dns-host`; `domain ls` shows the recorded DNS host next to what the
+  name servers say now. `ngitool dns …` is the same command.
+- Dashboard: the DNS section lists every domain — recorded, or used by a
+  route — with its DNS host, name servers, zone certificates and routes,
+  and flags a domain whose name servers moved. `/lookup` refreshes it.
+- After a route is added, NgiTool prints the A record to create (with the
+  server's IP and, on Cloudflare, the cloud colour); `rm` names the records
+  you can delete.
+
+### Removed
+
+- DNS accounts (`dns account add|ls|show|verify|edit|rm`, `dns providers`,
+  `dns zones`) and the Cloudflare, DigitalOcean, Hetzner and manual
+  drivers. NgiTool never creates, changes or deletes DNS records.
+- Let's Encrypt DNS-01 (`--challenge dns`) and the certbot DNS hook:
+  Let's Encrypt is HTTP-01 only, so it issues no wildcards. For a wildcard,
+  import one (`--kind origin` behind Cloudflare, `--kind custom`).
+- Automatic Origin CA issuing through the Cloudflare API.
+- `edge init` no longer asks for a Cloudflare token.
+- `--account`, `--token-file`, `--no-token` and `--purge-dns` are accepted
+  but do nothing (deprecated).
+
+### Upgrading
+
+- state.json moves to schema 7: DNS accounts are dropped and each domain
+  keeps the DNS host it was on (a Cloudflare account becomes `cloudflare`).
+  Certificates and routes are unchanged.
+- Token files are left on disk (`/etc/ngitool/dns/`, the edge stack's
+  `secrets/`) and the edge stack is not changed, so renewals of DNS-01
+  certificates issued through Cloudflare by an earlier release keep
+  working. DNS-01 certificates issued through DigitalOcean or Hetzner can
+  no longer renew: replace them (`ngitool cert add … --kind origin|custom`,
+  or HTTP-01 per host).
+
 ## v1.0.0-test.3 — 2026-12-04
 
 ### Fixed

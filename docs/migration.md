@@ -15,10 +15,10 @@ Examples use `/srv/nginx-edge` for the directory. Use yours.
 | nginx files | `conf/sites/<host>.conf`, `conf/locations/<host>/<path>.conf`, `conf/snippets/ssl/<cert>.conf` with `# Managed by edge` | `conf/sites/<host>.conf`, `conf/locations/<host>/<path>.conf`, `conf/ngitool/upstreams/`, `conf/conf.d/ngitool.conf`, `conf/snippets/ngitool-proxy.conf` with `# Managed by NgiTool` |
 | Upstreams | `set $upstream app:3000; proxy_pass http://$upstream;` | `upstream ngt_<pool> { server app:3000 resolve; }` (nginx ≥ 1.27.3), same targets |
 | Certificates | `edge.json` certs | registered in state with the same files |
-| Domains | `edge.json` domains with Cloudflare zone ids | state domains, same zone ids |
+| Domains | `edge.json` domains with Cloudflare zone ids | state domains; a zone id means the domain is recorded as on Cloudflare |
 | Apps | `apps/<name>/compose.yaml` symlinks, `apps/<name>/edge.override.yaml` | linked apps with the same compose files; each keeps its `edge.override.yaml` as the last `-f` until `ngitool app inline` writes the same network and aliases into the project's compose file (marked `# ngitool`) and deletes it |
 | Hand-written files | `conf/sites/00-default.conf`, any file without `# Managed by edge` | left in place, untouched, still included |
-| Cloudflare token | `secrets/cloudflare.ini` | used in place; never copied, never printed |
+| Cloudflare token | `secrets/cloudflare.ini` | left in place for certbot's DNS-01 renewals; NgiTool itself never reads it |
 | Containers | compose project `edge` | the same project, the same containers |
 | Commands | `edge …` | `ngitool …` (see the table at the end) |
 
@@ -180,7 +180,7 @@ the legacy override again.
 | `edge status` | `ngitool edge status`, `ngitool route ls` |
 | `edge site add api.example.com` | `ngitool route add api.example.com` |
 | `edge path add example.com/admin` | `ngitool route add example.com/admin` |
-| `edge domain add example.com` | `ngitool route add example.com --issue letsencrypt --dns proxied` |
+| `edge domain add example.com` | `ngitool domain add example.com`, then `ngitool route add example.com` |
 | `--app shop/web:3000`, `--container x:3000`, `--port 3001`, `--static dir` | `--to app:shop/web:3000`, `--to container:x:3000`, `--to port:3001`, `--to static:dir` |
 | `edge http <host> serve` | `ngitool route edit <host> --http serve` |
 | `edge enable` / `disable` | `ngitool route enable` / `disable` |

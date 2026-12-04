@@ -270,8 +270,9 @@ type Route struct {
 	Pool     string `json:"pool"`
 	Enabled  bool   `json:"enabled"`
 	HTTP     string `json:"http"` // redirect or serve (RP-17)
-	// DNS is how the host's Cloudflare record is kept: proxied, dns-only,
-	// or skip / "" (NgiTool leaves DNS alone).
+	// DNS is how the host's record is set at the domain's DNS host, as the
+	// user said: proxied (Cloudflare's orange cloud) or dns-only. NgiTool
+	// never changes DNS records; this only chooses the certificate.
 	DNS      string   `json:"dns,omitempty"`
 	TLS      *TLS     `json:"tls,omitempty"` // nil: plain HTTP only
 	Options  Options  `json:"options"`
@@ -314,11 +315,10 @@ type Adopted struct {
 	At       string   `json:"adoptedAt"`
 }
 
-// DNS modes of a route's Cloudflare record.
+// DNS modes of a route's record (Cloudflare's proxy switch).
 const (
 	DNSProxied = "proxied"
 	DNSOnly    = "dns-only"
-	DNSSkip    = "skip"
 )
 
 // Cert is a certificate NgiTool issued or imported (prompt 5), on one
@@ -350,24 +350,18 @@ func (c Cert) TLS() *TLS {
 	return &TLS{Name: c.Name, Cert: c.Cert, Key: c.Key, Names: append([]string(nil), c.Names...), AOP: c.AOP}
 }
 
-// Zone is a Cloudflare zone a domain lives in.
-type Zone struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-// Domain is a zone NgiTool keeps DNS records in: the DNS account that
-// owns it, and its zone certificates (prompt 6). Cert is the legacy
-// edge.json default certificate, kept as it was migrated.
+// Domain is a registered domain (zone) routes live in: the DNS host the
+// user says it is on (internal/dnshost keys: cloudflare, digitalocean, …,
+// other) and its zone certificates. NgiTool keeps no DNS credentials and
+// never changes records (schema 7). Cert is the legacy edge.json default
+// certificate, kept as it was migrated.
 type Domain struct {
 	Name     string `json:"name"`
 	Instance string `json:"instance,omitempty"`
-	Zone     *Zone  `json:"zone,omitempty"`
 	Cert     string `json:"cert,omitempty"`
-	// Account is the DNS account (DNSAccount.Name) that owns the zone:
-	// set by domain add/edit, or cached when one account's FindZone
-	// answered (schema 5).
-	Account string `json:"account,omitempty"`
+	// DNS is the DNS host the domain is on, as chosen in route add or
+	// domain add|edit (detected from its NS records by default).
+	DNS string `json:"dns,omitempty"`
 	// Certs are the zone certificates by trust: names in State.Certs,
 	// covering the apex and *.apex (and *.sub for deeper hosts).
 	Certs ZoneCerts `json:"certs,omitzero"`
@@ -405,21 +399,6 @@ func (z *ZoneCerts) Set(trust, name string) {
 	}
 }
 
-// DNSAccount is a named account of a DNS provider (internal/dns). Its
-// token lives in Secret (a 0600 file under /etc/ngitool/dns/, or an edge
-// stack's secrets/cloudflare.ini adopted in place), never in state.json.
-type DNSAccount struct {
-	Name  string `json:"name"`
-	Kind  string `json:"kind"`
-	Label string `json:"label,omitempty"`
-	// Secret is the path of the file holding the token.
-	Secret string `json:"secret"`
-	// DefaultProxied: new Cloudflare records are proxied unless the route
-	// says otherwise.
-	DefaultProxied bool   `json:"defaultProxied,omitempty"`
-	Added          string `json:"added,omitempty"`
-}
-
 // Edge is an edge stack NgiTool runs: its directory and compose project.
 // Its nginx is the instance "edge:<dir>", adopted like any other.
 type Edge struct {
@@ -442,30 +421,6 @@ type State struct {
 	Certs     []Cert        `json:"certs"`
 	Domains   []Domain      `json:"domains"`
 	Edges     []Edge        `json:"edges"`
-	// DNSAccounts are the named DNS provider accounts (schema 5).
-	DNSAccounts []DNSAccount `json:"dnsAccounts"`
-}
-
-// DNSAccount returns the account named name, or nil.
-func (s *State) DNSAccount(name string) *DNSAccount {
-	for i := range s.DNSAccounts {
-		if s.DNSAccounts[i].Name == name {
-			return &s.DNSAccounts[i]
-		}
-	}
-	return nil
-}
-
-// DomainsOf are the names of the domains account owns, sorted.
-func (s *State) DomainsOf(account string) []string {
-	var out []string
-	for _, d := range s.Domains {
-		if d.Account == account {
-			out = append(out, d.Name)
-		}
-	}
-	sort.Strings(out)
-	return out
 }
 
 // ZoneCertOf reports whether cert name is a zone certificate of some
@@ -702,18 +657,11 @@ func (s *State) Clone() *State {
 	c := &State{Schema: s.Schema}
 	c.Instances = append([]Adopted{}, s.Instances...)
 	c.Edges = append([]Edge(nil), s.Edges...)
-	c.DNSAccounts = append([]DNSAccount(nil), s.DNSAccounts...)
 	for _, ct := range s.Certs {
 		ct.Names = append([]string(nil), ct.Names...)
 		c.Certs = append(c.Certs, ct)
 	}
-	for _, d := range s.Domains {
-		if d.Zone != nil {
-			z := *d.Zone
-			d.Zone = &z
-		}
-		c.Domains = append(c.Domains, d)
-	}
+	c.Domains = append([]Domain(nil), s.Domains...)
 	for _, a := range s.Apps {
 		a.Files = append([]string(nil), a.Files...)
 		a.Profiles = append([]string(nil), a.Profiles...)

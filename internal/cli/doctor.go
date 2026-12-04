@@ -52,11 +52,9 @@ var checks = []Check{
 	{ID: "routes", Label: "Routes & pools", Run: checkRoutesPools},
 	{ID: "state", Label: "State directory", Run: checkStateDir},
 	{ID: "updates", Label: "Update source", Run: checkUpdates},
-	{ID: "dns-accounts", Label: "DNS accounts", Run: checkDNSAccounts, Group: groupDNS},
-	{ID: "zones", Label: "Zone owners", Run: checkZoneOwners, Group: groupDNS},
+	{ID: "domains", Label: "Domains", Run: checkDomains, Group: groupDNS},
 	{ID: "zone-certs", Label: "Zone certificates", Run: checkZoneCertUse, Group: groupDNS},
 	{ID: "cert-expiry", Label: "Expiry", Run: checkCertExpiry, Group: groupDNS},
-	{ID: "secrets-mount", Label: "certbot secrets", Run: checkSecretsMount, Group: groupDNS},
 }
 
 type doctorLine struct {
@@ -72,7 +70,7 @@ func doctorCmd(e *env) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use:         "doctor",
-		Short:       "root, docker, compose, ss, front door, configs, apps, routes, DNS accounts, certificates, state, updates",
+		Short:       "root, docker, compose, ss, front door, configs, apps, routes, domains, certificates, state, updates",
 		Long:        "Runs every check at once and prints ✔ ok, ! warning or ✖ failed, with a fix for each line that is not ok.\nExits 1 when a check failed.",
 		Annotations: map[string]string{annGroup: "server", annSynopsis: "doctor [--json]"},
 		Args:        noArgs,

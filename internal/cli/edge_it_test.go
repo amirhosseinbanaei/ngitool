@@ -77,7 +77,7 @@ func TestIntegrationEdgeStack(t *testing.T) {
 	// tests found it leaking into app runs); edge init takes its project
 	// from it, and every compose run scrubs it and passes -p (DOCK-08).
 	t.Setenv("COMPOSE_PROJECT_NAME", project)
-	ngt(ExitOK, "edge", "init", stack, "--network", network, "--email", "it@example.com", "--no-token",
+	ngt(ExitOK, "edge", "init", stack, "--network", network, "--email", "it@example.com",
 		"--server-ip", "203.0.113.10", "--http-port", "18080", "--https-port", "18443", "--start", "--yes")
 	os.Unsetenv("COMPOSE_PROJECT_NAME")
 	for _, f := range []string{"compose.yaml", "conf/nginx.conf", ".ngitool-edge", "secrets/cloudflare.ini", ".env"} {

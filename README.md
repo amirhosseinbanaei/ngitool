@@ -35,14 +35,14 @@ rolled back.
 - **Docker Compose apps.** Link a project where it lives; NgiTool adds a few
   marked lines to its compose file so a plain `docker compose up -d` keeps
   the app routed. Build, restart, rebuild and follow logs from one place.
-- **HTTPS without the busywork.** Let's Encrypt (HTTP-01 or DNS-01, with a
-  preflight that protects your rate limit), Cloudflare Origin CA, your own
-  certificate, or self-signed. One shared certificate per zone
-  (`example.com` + `*.example.com`) instead of one per subdomain.
-- **DNS through your providers.** Named accounts for **Cloudflare**
-  (records, orange-cloud proxy, Origin CA), **DigitalOcean**, **Hetzner**,
-  and a **manual** mode that prints the records to create. Several accounts
-  of the same provider side by side.
+- **HTTPS without the busywork.** Let's Encrypt (HTTP-01, with a preflight
+  that protects your rate limit), Cloudflare Origin CA, your own certificate,
+  or self-signed. One Origin CA certificate per domain (`example.com` +
+  `*.example.com`) is shared by every subdomain.
+- **No DNS credentials.** NgiTool never logs in to your DNS and never
+  changes a record. It reads each domain's public NS records to show which
+  DNS it is on (Cloudflare, DigitalOcean, Hetzner, Route 53, your
+  registrar…), and tells you the A record to create.
 - **Safe by design.** Every change is a diff you confirm, a snapshot,
   `nginx -t`, a reload and a real request. Files NgiTool did not write are
   never rewritten. `ngitool rollback` restores any of the last 20 snapshots.
@@ -58,7 +58,7 @@ rolled back.
 - [Quickstart](#quickstart)
 - [The dashboard](#the-dashboard)
 - [Everyday tasks](#everyday-tasks)
-- [HTTPS, Cloudflare and DNS providers](#https-cloudflare-and-dns-providers)
+- [HTTPS, Cloudflare and DNS](#https-cloudflare-and-dns)
 - [Docker Compose apps](#docker-compose-apps)
 - [The edge stack](#the-edge-stack)
 - [Load balancing](#load-balancing)
@@ -178,7 +178,7 @@ anything while you watch.
 
 | 80×24, teal | 80×24, violet | 40×12 |
 |---|---|---|
-| ![Apps in the teal theme](docs/screenshots/teal-80x24.png) | ![DNS accounts in the violet theme](docs/screenshots/violet-80x24.png) | ![The overview on a phone-sized screen](docs/screenshots/ngitool-40x12.png) |
+| ![Apps in the teal theme](docs/screenshots/teal-80x24.png) | ![Domains and their DNS in the violet theme](docs/screenshots/violet-80x24.png) | ![The overview on a phone-sized screen](docs/screenshots/ngitool-40x12.png) |
 
 | Section | Shows |
 |---|---|
@@ -261,14 +261,18 @@ ngitool pool switch api --to container:api-v2:80    # blue/green: the old set st
 ngitool pool switch api --confirm                   # …until you confirm (or --revert)
 ```
 
-## HTTPS, Cloudflare and DNS providers
+## HTTPS, Cloudflare and DNS
+
+NgiTool keeps **no DNS credentials** and **never changes a DNS record**. You
+create the records at your DNS host; NgiTool only needs to know *which* DNS
+a domain is on, because that decides the certificate.
 
 ### Which certificate do I need?
 
 It depends on who your visitors connect to:
 
 ```
-DNS only (grey cloud, or a provider without a proxy)
+DNS only (grey cloud, or any DNS without a proxy)
   visitor ──HTTPS──► your nginx ──► app
   needs a certificate browsers trust: Let's Encrypt
 
@@ -289,64 +293,78 @@ Cloudflare proxied (orange cloud)
 - Behind Cloudflare, nginx and your apps still see the visitor's real IP
   (`ngitool edge cf-sync` keeps Cloudflare's IP ranges current).
 
-### When NgiTool has an API token for your DNS
+### Which DNS is a domain on?
 
-Add the account once:
-
-```bash
-ngitool dns account add --kind cloudflare   --name cf-main --token-file ~/cf.token
-ngitool dns account add --kind digitalocean --name do      --token-file ~/do.token
-ngitool dns account add --kind hetzner      --name hz      --token-file ~/hz.token
-ngitool dns zones                           # every zone every account can see
-```
-
-From then on **don't create records by hand** — `route add` does it:
+The first route of a domain asks **"Which DNS is example.com on?"**, with the
+answer its public NS records give already selected (no login, just a DNS
+lookup). The answer is saved with the domain, so later routes don't ask.
 
 ```bash
-# Cloudflare, orange cloud: the A record + an Origin CA certificate for example.com and *.example.com
-ngitool route add app.example.com --to app:shop/web:3000 --dns proxied
-
-# Any provider, no proxy: the A record + a Let's Encrypt certificate through DNS-01
-ngitool route add app.example.com --to app:shop/web:3000 --dns dns-only
+ngitool domain ls                                   # each domain, its DNS host, its name servers
+ngitool domain add example.com                      # detected from its NS records
+ngitool domain add example.org --dns-host hetzner   # or named by hand
+ngitool domain edit example.org --dns-host cloudflare
 ```
 
-The first host of a zone gets a **zone certificate** (`example.com` +
-`*.example.com`); every later subdomain reuses it without issuing anything.
-A host two levels down (`x.y.example.com`) reissues it with
-`*.y.example.com` and moves every route along in the same change.
-`--dns skip` leaves the record alone; `--cert` and `--issue` still choose a
-certificate by hand.
+`ngitool dns …` is the same command. In the dashboard, section **6 DNS**
+lists every domain — recorded ones and the ones your routes use — with its
+DNS host, what its NS records say now, its zone certificates and routes,
+and flags a domain whose name servers moved.
 
-| Provider | `--kind` | Records | Proxy | Origin CA | DNS-01 (wildcards) | Token |
-|---|---|:-:|:-:|:-:|:-:|---|
-| Cloudflare | `cloudflare` | ✔ | ✔ | ✔ | ✔ | API token: Zone → DNS → Edit, Zone → SSL and Certificates → Edit, Zone → Zone → Read |
-| DigitalOcean | `digitalocean` | ✔ | | | ✔ | personal access token with write scope |
-| Hetzner | `hetzner` | ✔ | | | ✔ | Hetzner Cloud project token (Read & Write) — old DNS Console tokens do not work |
-| Manual | `manual` | printed for you | | | | none |
+Known DNS hosts: `cloudflare`, `digitalocean`, `hetzner`, `route53`,
+`google`, `azure`, `godaddy`, `namecheap`, `porkbun`, `ovh`, `vercel`,
+`linode`, `vultr`, `arvancloud`, and `other` for anything else.
 
-Tokens are verified before they are kept, stored in
-`/etc/ngitool/dns/<name>.json` (0600) and never printed. More detail, and how
-to add a provider: [docs/dns-providers.md](docs/dns-providers.md).
+### Behind Cloudflare: the Origin CA certificate
 
-### When NgiTool has no token for your DNS
+1. Create the A record in Cloudflare, **proxied** (orange cloud).
+2. Add the route. On a terminal NgiTool asks which DNS the domain is on and
+   whether the host is proxied, then offers **Cloudflare Origin CA**:
+
+   ```bash
+   ngitool route add app.example.com --to app:shop/web:3000
+   ```
+
+3. It shows the steps in Cloudflare's dashboard — **SSL/TLS → Origin Server →
+   Create Certificate**, hostnames `example.com, *.example.com`, 15 years,
+   PEM — and you paste the certificate and the private key (or the path of
+   a file holding each).
+4. Set SSL/TLS to **Full (strict)**.
+
+That one certificate is the domain's **zone certificate**: every later
+subdomain reuses it without asking anything. Without a terminal, save the
+two PEM files first:
+
+```bash
+ngitool route add app.example.com --to app:shop/web:3000 --dns-host cloudflare --dns proxied \
+  --issue origin --cert-file origin.pem --key-file origin.key --yes
+# or for the whole domain up front:
+ngitool domain add example.com --dns-host cloudflare --issue origin --cert-file origin.pem --key-file origin.key
+```
+
+A host two levels down (`x.y.example.com`) is not covered by
+`*.example.com`: give it its own certificate, or create the Origin CA
+certificate with `*.y.example.com` too.
+
+### Any other DNS (or the grey cloud): Let's Encrypt
 
 Create the A record yourself (your server's IP), wait until it resolves, then:
 
 ```bash
-ngitool route add app.example.com --to app:shop/web:3000 --issue letsencrypt --challenge http
+ngitool route add app.example.com --to app:shop/web:3000 --issue letsencrypt
 ```
 
 Before asking Let's Encrypt, NgiTool fetches a test file from the name over
 the internet, so a wrong record or a closed port 80 never spends your rate
-limit. This also works behind Cloudflare's proxy. Or record the zone under a
-`manual` account (`ngitool domain add example.com --account registrar`) and
-NgiTool prints every record you need to create.
+limit. Let's Encrypt certificates are per host (HTTP-01 cannot issue
+wildcards); they renew on their own.
 
 ### Certificates by hand
 
 ```bash
-ngitool cert add example.com --wildcard --kind letsencrypt --challenge dns
-ngitool cert add example.com --wildcard --kind origin              # Cloudflare Origin CA
+ngitool cert add example.com --wildcard --kind origin \
+  --cert-file origin.pem --key-file origin.key                     # Cloudflare Origin CA (pasted without the files)
+ngitool cert add shop.example.com --kind letsencrypt               # HTTP-01
 ngitool cert add shop.example.com --kind custom --cert-file fullchain.pem --key-file privkey.pem
 ngitool cert ls                                                    # days left on each
 ngitool cert consolidate --dry-run                                 # move per-host certificates onto zone ones
@@ -410,7 +428,7 @@ binary.
 │   └── sites/<host>.conf       written by NgiTool
 ├── www/<folder>/           static sites (--to static:<folder>)
 ├── data/                   letsencrypt, certs, acme
-└── secrets/                DNS tokens certbot uses for DNS-01 (0600)
+└── secrets/                kept for renewals of DNS-01 certificates from older releases
 ```
 
 `ngitool edge up|down|restart|status`, `edge logs [host]` (status codes
@@ -455,7 +473,7 @@ ngitool route add api.example.com --to container:api1:80 --to container:api2:80 
 | Apps | `app link\|scan\|ls\|show`, `app up\|restart\|recreate\|rebuild\|pull\|stop\|down\|logs\|ps`, `app attach\|detach\|fix\|inline\|unlink` |
 | Edge stack | `edge init\|up\|down\|restart\|status\|logs\|cf-sync\|upgrade-assets`, `www ls\|rm` |
 | Certificates | `cert ls\|add\|renew\|rm\|aop\|consolidate`, `certbot [args…]` |
-| DNS | `dns providers`, `dns account add\|ls\|show\|verify\|edit\|rm`, `dns zones`, `domain add\|edit\|ls\|rm` |
+| Domains & DNS | `domain add\|edit\|ls\|rm` (also `dns …`) |
 | Apply | `diff`, `apply`, `rollback [instance] [snapshot]`, `test`, `reload` |
 | Instances | `scan`, `instances`, `inspect [id]`, `instance adopt\|release\|externalize` |
 | Server | `doctor`, `migrate edge <dir>` |
@@ -477,7 +495,7 @@ skips typed ones, `--no-color` (or `NO_COLOR=1`) prints plain text.
   overwrite them, or stop.
 - **Snapshots** of the last 20 applies per instance live in
   `/var/lib/ngitool/backups/`; `ngitool rollback` restores one.
-- **Secrets** (tokens, private keys) are written 0600 and never printed or
+- **Secrets** (private keys) are written 0600 and never printed or
   logged.
 - **Known situations** each have an ID (`RP-07`, `LB-03`, …), printed with
   the message and listed in [docs/edge-cases.md](docs/edge-cases.md).
@@ -487,7 +505,6 @@ skips typed ones, `--no-color` (or `NO_COLOR=1`) prints plain text.
 | Path | What |
 |---|---|
 | `/etc/ngitool/config.json` | settings (`updateCheck`, `pruneAfterNoCache`, `snapshots`, …) |
-| `/etc/ngitool/dns/<account>.json` | DNS account tokens (0600) |
 | `/var/lib/ngitool/state.json` | instances, routes, pools, apps, certificates, domains |
 | `/var/lib/ngitool/backups/` | apply snapshots |
 | `/var/lib/ngitool/compose-backups/` | compose files as they were before NgiTool edited them |
@@ -525,9 +542,9 @@ in the background and mentions a newer version in one line. Turn it off with
 | Cloudflare **525** | no certificate for the name, or AOP on in nginx but off in Cloudflare | `ngitool cert ls`, `ngitool cert aop <name> off` |
 | Cloudflare **526** | the certificate is not valid for Full (strict) | Origin CA or Let's Encrypt: `ngitool cert add` |
 | Redirect loop behind Cloudflare | SSL mode "Flexible" | set Cloudflare SSL/TLS to Full (strict) |
-| Let's Encrypt HTTP-01 fails | DNS points elsewhere, port 80 closed, or "Always Use HTTPS" in Cloudflare | the preflight names the host and the reason; or use `--challenge dns` |
+| Let's Encrypt HTTP-01 fails | DNS points elsewhere, port 80 closed, or "Always Use HTTPS" in Cloudflare | the preflight names the host and the reason; behind Cloudflare use an Origin CA certificate instead |
 | `network edge … could not be found` | the edge stack was never created on this server | `ngitool edge init --start` |
-| A DNS account fails to verify | wrong token or missing scopes | `ngitool dns account verify <name>`, `ngitool doctor` |
+| A domain's DNS host is flagged | its name servers moved, or it was never recorded | `ngitool domain ls`, `ngitool domain edit <domain> --dns-host <host>` |
 
 ## Migrating from nginx-edge
 

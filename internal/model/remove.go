@@ -48,7 +48,7 @@ type CertRef struct{ Instance, Name string }
 type Extras struct {
 	Certs []CertRef `json:"certs"`
 	WWW   []string  `json:"www"` // static folders
-	DNS   []string  `json:"dns"` // hostnames whose A/AAAA records go
+	DNS   []string  `json:"dns"` // hostnames whose DNS records the user may delete (NgiTool never does)
 	Down  []string  `json:"down"`
 }
 
@@ -374,7 +374,7 @@ func PlanRemoval(st *State, t Target, wwwExists func(string) bool) (*Removal, er
 	sort.Strings(rm.Extras.WWW)
 
 	for _, r := range st.Routes {
-		if !drop[r.ID] || r.Path != "" || (r.DNS != DNSProxied && r.DNS != DNSOnly) {
+		if !drop[r.ID] || r.Path != "" {
 			continue
 		}
 		rm.Extras.DNS = append(rm.Extras.DNS, r.Host)

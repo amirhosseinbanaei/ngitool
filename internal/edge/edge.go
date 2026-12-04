@@ -10,7 +10,7 @@
 //	<dir>/www/                    static sites, mounted at /var/www
 //	<dir>/data/{letsencrypt,letsencrypt-log,certs,acme}/
 //	<dir>/secrets/cloudflare.ini  the Cloudflare token (0600, dir 0700)
-//	<dir>/secrets/dns/            per-account token copies for certbot DNS-01
+//	<dir>/secrets/dns/            token copies of older releases (certbot renewals of DNS-01 certificates)
 //
 // nginx files of routes are not written here: internal/apply does that.
 package edge
@@ -291,7 +291,7 @@ func WriteToken(dir, token string) error {
 	if token == "" {
 		token = Placehold
 	}
-	body := "# Cloudflare API token — used by certbot (DNS-01) and by NgiTool (DNS records, Origin CA).\n" +
+	body := "# Cloudflare API token for certbot DNS-01 renewals of certificates made by older releases. NgiTool itself no longer uses it.\n" +
 		"dns_cloudflare_api_token = " + token + "\n"
 	return writeNoFollow(l.Token(), []byte(body), 0o600)
 }

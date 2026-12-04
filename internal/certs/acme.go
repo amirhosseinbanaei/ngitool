@@ -142,7 +142,7 @@ func Failed(cs []Check) []Check {
 
 // PreflightFix is what to do when the preflight fails.
 const PreflightFix = "point the DNS A record at this server, open port 80, and for Cloudflare-proxied hosts turn " +
-	"\"Always Use HTTPS\" off — or use the DNS challenge (--challenge dns) (CERT-01)"
+	"\"Always Use HTTPS\" off — or, proxied, use a Cloudflare Origin CA certificate (--issue origin) (CERT-01)"
 
 // ── certbot ─────────────────────────────────────────────────────────────────
 
@@ -169,7 +169,7 @@ type Issue struct {
 }
 
 // ErrWildcardHTTP is HTTP-01 asked for a wildcard.
-var ErrWildcardHTTP = errors.New("the HTTP challenge cannot issue wildcards — use the DNS challenge (--challenge dns)")
+var ErrWildcardHTTP = errors.New("the HTTP challenge cannot issue wildcards — import one instead (--kind origin behind Cloudflare, --kind custom)")
 
 // CertbotArgs are certbot's arguments for an issue (certonly).
 func (i Issue) CertbotArgs() ([]string, error) {

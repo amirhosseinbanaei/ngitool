@@ -89,15 +89,11 @@ func (m Model) sectionRows(s section) []item {
 				detail: func(m Model, w int) []string { return m.certDetail(c, w) }})
 		}
 	case secDNS:
-		for _, a := range d.Accounts {
-			zones := make([]string, len(a.Zones))
-			for i, z := range a.Zones {
-				zones[i] = z.Name
-			}
-			out = append(out, item{key: a.Name, search: strings.Join(append([]string{a.Name, a.Kind, a.Label, a.Status}, zones...), " "),
-				copy: a.Name, title: "DNS account " + a.Name,
-				line:   func(m Model, w int) string { return m.accountLine(a, w) },
-				detail: func(m Model, w int) []string { return m.accountDetail(a, w) }})
+		for _, dm := range d.Domains {
+			out = append(out, item{key: dm.Name, search: strings.Join(append([]string{dm.Name, dm.DNS, dm.Detected, dm.Status}, dm.NS...), " "),
+				copy: dm.Name, title: "Domain " + dm.Name,
+				line:   func(m Model, w int) string { return m.domainLine(dm, w) },
+				detail: func(m Model, w int) []string { return m.domainDetail(dm, w) }})
 		}
 	case secEdge:
 		seen := map[string]bool{}
@@ -289,14 +285,12 @@ func (m Model) daysLeft(c Cert) string {
 	return st.ok.S(fmt.Sprintf("%dd left", d))
 }
 
-func (m Model) accountSym(status string) string {
+func (m Model) domainSym(status string) string {
 	switch status {
-	case AccountOK:
+	case DomainOK:
 		return m.checkSym("ok")
-	case AccountWarn:
+	case DomainWarn:
 		return m.checkSym("warn")
-	case AccountFail:
-		return m.checkSym("fail")
 	}
 	return m.theme.st.muted.S(m.theme.sym("○", "o"))
 }
@@ -421,25 +415,25 @@ func (m Model) certLine(c Cert, w int) string {
 	return m.cols(sym, name, mid, m.daysLeft(c), w)
 }
 
-func (m Model) accountLine(a Account, w int) string {
+func (m Model) domainLine(dm Domain, w int) string {
 	st := m.theme.st
-	mid := a.Kind + " " + m.dot() + " " + plural(len(a.Zones), "zone")
-	if !a.Saved {
-		mid += " " + m.dot() + " not saved"
+	mid := st.warn.S("DNS not recorded")
+	if dm.DNS != "" {
+		mid = dm.DNS
 	}
-	right := st.muted.S("not verified")
-	switch a.Status {
-	case AccountOK:
-		right = st.ok.S("verified")
-	case AccountWarn:
-		right = st.warn.S("lacks a permission")
-	case AccountFail:
-		right = st.err.S("failing")
+	mid += " " + m.dot() + " " + plural(len(dm.Routes), "route")
+	right := st.muted.S("not looked up")
+	switch {
+	case dm.Err != "":
+		right = st.muted.S("lookup failed")
+	case dm.Status == DomainOK:
+		right = st.ok.S("NS agree")
+	case dm.Status == DomainWarn && dm.DNS == "":
+		right = st.warn.S("NS: " + dm.Detected)
+	case dm.Status == DomainWarn:
+		right = st.warn.S("NS say " + dm.Detected)
 	}
-	if a.Kind == "manual" {
-		right = st.muted.S("by hand")
-	}
-	return m.cols(m.accountSym(a.Status), st.text.S(a.Name), mid, right, w)
+	return m.cols(m.domainSym(dm.Status), st.text.S(dm.Name), mid, right, w)
 }
 
 func (m Model) instanceLine(in Instance, w int) string {
@@ -579,9 +573,12 @@ func (m Model) routeDetail(r Route, w int) []string {
 		tls = r.Cert + st.muted.S(" "+m.dot()+" port 80 "+r.HTTP)
 	}
 	out = m.grid(out, w, "TLS", tls, false)
-	dns := r.DNS
-	if dns == "" || dns == "skip" {
-		dns = st.muted.S("left alone")
+	dns := st.muted.S("your A record — NgiTool does not change DNS")
+	switch r.DNS {
+	case "proxied":
+		dns = "proxied by Cloudflare" + st.muted.S(" (orange cloud)")
+	case "dns-only":
+		dns = "Cloudflare, DNS only" + st.muted.S(" (grey cloud)")
 	}
 	out = m.grid(out, w, "DNS", dns, false)
 	if r.WWW {
@@ -753,50 +750,59 @@ func (m Model) certDetail(c Cert, w int) []string {
 	return out
 }
 
-func (m Model) accountDetail(a Account, w int) []string {
+func (m Model) domainDetail(dm Domain, w int) []string {
 	st := m.theme.st
-	head := m.accountSym(a.Status) + " "
-	switch a.Status {
-	case AccountOK:
-		head += st.ok.S("token verified")
-	case AccountWarn:
-		head += st.warn.S("verified, lacks a permission")
-	case AccountFail:
-		head += st.err.S("verification failed")
+	head := m.domainSym(dm.Status) + " "
+	switch {
+	case dm.Err != "":
+		head += st.muted.S("NS lookup failed")
+	case dm.Status == DomainOK:
+		head += st.ok.S("its name servers agree")
+	case dm.Status == DomainWarn && dm.DNS == "":
+		head += st.warn.S("DNS host not recorded")
+	case dm.Status == DomainWarn:
+		head += st.warn.S("its name servers name another DNS host")
 	default:
-		head += st.muted.S("not verified yet")
+		head += st.muted.S("not looked up yet")
 	}
-	if at := m.since(a.At); at != "" {
+	if at := m.since(dm.At); at != "" {
 		head += st.muted.S(" " + m.dot() + " " + at)
 	}
 	out := []string{head}
-	if a.Detail != "" {
-		out = m.wrapLines(out, a.Detail, w, "", st.muted)
+	if dm.Err != "" {
+		out = m.wrapLines(out, dm.Err, w, "", st.muted)
 	}
 	out = append(out, "")
-	out = m.grid(out, w, "Provider", a.Kind, false)
-	if a.Label != "" {
-		out = m.grid(out, w, "Label", a.Label, false)
+	rec := st.warn.S("not recorded — e sets it")
+	if dm.DNS != "" {
+		rec = dm.DNS
 	}
-	where := a.Secret
-	if !a.Saved {
-		where += st.muted.S(" (not saved)")
+	out = m.grid(out, w, "DNS", rec, false)
+	if dm.Detected != "" {
+		out = m.grid(out, w, "Detected", dm.Detected, false)
 	}
-	out = m.grid(out, w, "Token in", where, true)
-	out = m.heading(out, "Zones")
-	if len(a.Zones) == 0 {
-		out = append(out, st.muted.S("none recorded yet"))
+	if len(dm.NS) > 0 {
+		out = m.grid(out, w, "NS", strings.Join(dm.NS, ", "), true)
 	}
-	for _, z := range a.Zones {
-		line := st.text.S(z.Name)
-		if len(z.Routes) > 0 {
-			line += st.muted.S(" " + m.dot() + " " + plural(len(z.Routes), "route"))
-		}
-		out = append(out, m.theme.Truncate(line, w))
-		for _, r := range z.Routes {
-			out = append(out, "  "+m.theme.Truncate(st.muted.S(r), max(1, w-2)))
-		}
+	certs := st.muted.S("none")
+	if len(dm.Certs) > 0 {
+		certs = strings.Join(dm.Certs, ", ")
 	}
+	out = m.grid(out, w, "Zone certs", certs, true)
+	if len(dm.Proxied) > 0 {
+		out = m.grid(out, w, "Proxied", strings.Join(dm.Proxied, ", "), true)
+	}
+	if !dm.Recorded {
+		out = append(out, "", m.theme.Truncate(st.muted.S("only its routes name it — a records it"), w))
+	}
+	out = m.heading(out, "Routes")
+	if len(dm.Routes) == 0 {
+		out = append(out, st.muted.S("none"))
+	}
+	for _, r := range dm.Routes {
+		out = append(out, m.theme.Truncate(r, w))
+	}
+	out = append(out, "", m.theme.Truncate(st.muted.S("NgiTool never changes DNS: make the A records at this DNS host"), w))
 	return out
 }
 

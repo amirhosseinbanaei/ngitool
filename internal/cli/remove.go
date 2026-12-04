@@ -12,7 +12,6 @@ import (
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/compose"
-	"github.com/amirhosseinbanaei/NgiTool/internal/dns"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
@@ -21,7 +20,8 @@ import (
 
 // rmOpts are the flags of every removal (rm, reset, cert rm, www rm,
 // domain rm): --force allows a cascade off a terminal, --purge deletes
-// what becomes unused, --purge-dns only its DNS records.
+// what becomes unused. DNS records are never touched: NgiTool names the
+// ones to delete by hand.
 type rmOpts struct {
 	txFlags
 	kind, certTo, dir string
@@ -30,8 +30,9 @@ type rmOpts struct {
 
 func (o *rmOpts) add(c *cobra.Command) {
 	c.Flags().StringVar(&o.certTo, "cert-to", "", "certificates: move the routes using it to this certificate")
-	c.Flags().BoolVar(&o.purge, "purge", false, "also delete what nothing uses any more: certificates, static folders, DNS records, app containers")
-	c.Flags().BoolVar(&o.purgeDNS, "purge-dns", false, "also delete the Cloudflare DNS records of removed hosts")
+	c.Flags().BoolVar(&o.purge, "purge", false, "also delete what nothing uses any more: certificates, static folders, app containers")
+	c.Flags().BoolVar(&o.purgeDNS, "purge-dns", false, "")
+	_ = c.Flags().MarkDeprecated("purge-dns", "NgiTool no longer changes DNS: delete the records at your DNS host")
 	o.txFlags.add(c)
 }
 
@@ -44,8 +45,9 @@ func rmCmd(e *env) *cobra.Command {
 		Long: "Shows the cascade first (cli/src/remove.mjs): a host takes its paths, a domain its hosts (but not those of\n" +
 			"a more specific domain), an app the routes to it, a certificate the routes using it unless --cert-to moves\n" +
 			"them, a static folder the routes serving it. Then what is left unused — certificates, static folders,\n" +
-			"DNS records, app containers — is offered for deletion (pre-ticked: certificates), or deleted with --purge.\n" +
-			"Off a terminal a cascade needs --force. Without an argument: a picker.",
+			"app containers — is offered for deletion (pre-ticked: certificates), or deleted with --purge. DNS records\n" +
+			"stay: NgiTool names the ones to delete at your DNS host. Off a terminal a cascade needs --force.\n" +
+			"Without an argument: a picker.",
 		Example:     "ngitool rm api.example.com\nngitool rm example.com/blog --yes\nngitool rm --domain example.com --force --yes --purge\nngitool rm --cert old.example.com --cert-to example.com",
 		Annotations: map[string]string{annGroup: "routes", annSynopsis: "rm [host[/path]] [--purge]"},
 		Args:        maxArgs(1),
@@ -222,7 +224,7 @@ func (e *env) rmTarget(ctx context.Context, st *model.State, o *rmOpts, args []s
 			return o
 		}
 		v, err := ui.Select(ui.SelectOpts{Title: "What do you want to remove?", Options: []ui.Option{
-			opt(model.RmDomain, "Domain", "with its hosts, paths, certificate and DNS"),
+			opt(model.RmDomain, "Domain", "with its hosts, paths and certificate"),
 			opt(model.RmHost, "Host", "with its paths"),
 			opt(model.RmPath, "Path", "one path route"),
 			opt(model.RmApp, "App", "unlink it, with the routes that use it"),
@@ -392,7 +394,7 @@ func printRemoval(st *model.State, rm *model.Removal) {
 	ui.Plan(title, pairs)
 }
 
-// pickExtras: --purge all, --purge-dns the DNS records, a terminal asks
+// pickExtras: --purge all, a terminal asks
 // (certificates pre-ticked), otherwise none.
 func pickExtras(o *rmOpts, yes bool, rm *model.Removal, exists func(string) bool) (map[string]bool, error) {
 	var opts []ui.Option
@@ -406,9 +408,6 @@ func pickExtras(o *rmOpts, yes bool, rm *model.Removal, exists func(string) bool
 		if exists(w) {
 			opts = append(opts, ui.Option{Value: "www:" + w, Label: "www/" + w, Hint: "static files — deleted from disk"})
 		}
-	}
-	for _, h := range rm.Extras.DNS {
-		opts = append(opts, ui.Option{Value: "dns:" + h, Label: "DNS " + h, Hint: "A/AAAA records in Cloudflare"})
 	}
 	for _, a := range rm.Extras.Down {
 		opts = append(opts, ui.Option{Value: "down:" + a, Label: "stop " + a, Hint: "docker compose down — data volumes are kept"})
@@ -428,12 +427,6 @@ func pickExtras(o *rmOpts, yes bool, rm *model.Removal, exists func(string) bool
 		for _, v := range vs {
 			out[v] = true
 		}
-	case o.purgeDNS:
-		for _, x := range opts {
-			if strings.HasPrefix(x.Value, "dns:") {
-				out[x.Value] = true
-			}
-		}
 	}
 	return out, nil
 }
@@ -451,8 +444,7 @@ func picked(p map[string]bool, prefix string) []string {
 
 // applyRemoval makes it so: one transaction per instance, then (only once
 // nginx accepted) stopping apps, certificate files, folders, NgiTool's
-// compose file lines,
-// DNS records and state.
+// compose file lines and state; the DNS records left behind are named.
 func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *model.Removal, sel map[string]bool, stackDir string) error {
 	ctx := cmd.Context()
 	if o.dryRun {
@@ -545,9 +537,6 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 		}
 		ui.Done(name + " unlinked " + ui.Muted("— only NgiTool's marked lines left its compose files"))
 	}
-	if hosts := picked(sel, "dns:"); len(hosts) > 0 {
-		e.deleteDNS(ctx, st, hosts)
-	}
 	// What nothing uses any more but stays, so it can be deleted later.
 	var kept []string
 	for _, c := range rm.Extras.Certs {
@@ -560,13 +549,11 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 			kept = append(kept, "www/"+w+" (ngitool www rm "+w+")")
 		}
 	}
-	for _, h := range rm.Extras.DNS {
-		if !sel["dns:"+h] {
-			kept = append(kept, "DNS "+h)
-		}
-	}
 	if len(kept) > 0 {
 		ui.Hint("kept, unused now: " + strings.Join(kept, ", ") + " — --purge deletes them")
+	}
+	if len(rm.Extras.DNS) > 0 {
+		ui.Hint("DNS: delete the records of " + strings.Join(rm.Extras.DNS, ", ") + " at your DNS host if nothing else uses them — NgiTool does not change DNS")
 	}
 	return e.withLock(ctx, true, func() error {
 		cur, err := model.Load(e.paths)
@@ -584,70 +571,6 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 		}
 		return nil
 	})
-}
-
-// deleteDNS removes the A/AAAA records of hosts through the DNS account
-// that owns each host's zone (a manual account prints what to delete).
-// A host whose A record points anywhere but this server (it moved, or
-// was never NgiTool's) keeps its records.
-func (e *env) deleteDNS(ctx context.Context, st *model.State, hosts []string) {
-	ip := serverIP(st, nil)
-	for _, h := range hosts {
-		a, z, err := e.zoneOwner(ctx, st, strings.TrimPrefix(h, "www."), "")
-		if err != nil {
-			ui.Warning(h + ": " + err.Error() + " — DNS record left alone")
-			continue
-		}
-		if a == nil || z == nil {
-			ui.Warning(h + ": no DNS account sees its zone — delete the DNS record yourself")
-			continue
-		}
-		p, err := a.provider()
-		if err != nil {
-			ui.Warning(err.Error())
-			continue
-		}
-		if !a.caps().Records {
-			_, err := p.DeleteRecords(ctx, *z, h)
-			printByHand(err)
-			continue
-		}
-		if why := foreignRecords(ctx, p, *z, h, ip); why != "" {
-			ui.Warning(h + ": " + why + " — DNS record left alone")
-			continue
-		}
-		_ = ui.Task("Deleting DNS record "+h, func(t *ui.TaskCtl) error {
-			n, err := p.DeleteRecords(ctx, *z, h)
-			if err != nil {
-				ui.Warning(err.Error())
-				return nil
-			}
-			t.Update("Deleting DNS record " + h + ui.Muted(" ("+strconv.Itoa(n)+" removed, account "+a.label()+")"))
-			return nil
-		})
-	}
-}
-
-// foreignRecords says why h's records are not this server's to delete,
-// or "" when every A record points at ip (no A record at all: nothing to
-// lose, the delete only clears AAAA).
-func foreignRecords(ctx context.Context, p dns.Provider, z model.Zone, h, ip string) string {
-	rs, err := p.Records(ctx, z, h)
-	if err != nil {
-		return err.Error()
-	}
-	for _, r := range rs {
-		if r.Type != "A" {
-			continue
-		}
-		if ip == "" {
-			return "this server's public IP is unknown (SERVER_IP in the edge stack's .env), so its A record " + r.Content + " may not be ours"
-		}
-		if r.Content != ip {
-			return "its A record points at " + r.Content + ", not this server (" + ip + ")"
-		}
-	}
-	return ""
 }
 
 // wwwStackDir is the edge stack whose www/ a removal touches.

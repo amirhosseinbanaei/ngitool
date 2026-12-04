@@ -1,5 +1,5 @@
 // Package tui is NgiTool's dashboard: a full-screen Bubble Tea v2 program
-// that shows routes, apps, pools, certificates, DNS accounts, instances and
+// that shows routes, apps, pools, certificates, domains, instances and
 // doctor's checks, and acts by launching the ngitool binary itself
 // (tea.ExecProcess), so every wizard, confirm, diff and apply transaction is
 // the CLI's own. It never writes state, nginx files or compose files, and it
@@ -32,7 +32,7 @@ type Source interface {
 type Refresh struct {
 	Docker bool // docker ps + inspect: container states, networks, aliases
 	Scan   bool // the nginx scan (the 60 s cache when it is fresh)
-	DNS    bool // verify every DNS account's token with its provider
+	DNS    bool // look up every domain's NS records (which DNS it is on)
 	Fresh  bool // with Scan: scan now, not from the 60 s cache (R)
 }
 
@@ -170,32 +170,28 @@ type Cert struct {
 	Routes    []string  `json:"routes,omitempty"`
 }
 
-// Zone is a DNS zone an account sees or owns, with the routes it serves.
-type Zone struct {
-	Name   string   `json:"name"`
-	Routes []string `json:"routes,omitempty"`
-	Certs  []string `json:"certs,omitempty"`
-}
-
-// Account statuses.
+// Domain statuses: whether its NS records agree with the DNS host recorded.
 const (
-	AccountOK      = "ok"
-	AccountWarn    = "warn" // verified, lacks a permission
-	AccountFail    = "fail"
-	AccountUnknown = "unknown" // not verified yet
+	DomainOK      = "ok"
+	DomainWarn    = "warn"    // NS records name another host, or none is recorded
+	DomainUnknown = "unknown" // not looked up yet, or the lookup failed
 )
 
-// Account is a DNS provider account. The token is never part of it.
-type Account struct {
-	Name   string    `json:"name"`
-	Kind   string    `json:"kind"` // cloudflare, digitalocean, hetzner, manual
-	Label  string    `json:"label,omitempty"`
-	Saved  bool      `json:"saved"`  // false: an edge stack's ini or $CLOUDFLARE_API_TOKEN
-	Secret string    `json:"secret"` // where the token lives (a path), never its value
-	Status string    `json:"status"`
-	Detail string    `json:"detail,omitempty"`
-	At     time.Time `json:"at,omitzero"`
-	Zones  []Zone    `json:"zones,omitempty"`
+// Domain is a domain with the DNS it is on. NgiTool keeps no DNS
+// credentials: the host is recorded (route add, domain add) and checked
+// against the domain's public NS records.
+type Domain struct {
+	Name     string    `json:"name"`
+	DNS      string    `json:"dns,omitempty"` // recorded: a DNS host label
+	Detected string    `json:"detected,omitempty"`
+	NS       []string  `json:"ns,omitempty"`
+	Err      string    `json:"error,omitempty"` // the NS lookup failed
+	Recorded bool      `json:"recorded"`        // false: only its routes name it
+	Status   string    `json:"status"`
+	At       time.Time `json:"at,omitzero"`
+	Certs    []string  `json:"certs,omitempty"`   // its zone certificates
+	Routes   []string  `json:"routes,omitempty"`  // routes of its hosts
+	Proxied  []string  `json:"proxied,omitempty"` // hosts declared proxied by Cloudflare
 }
 
 // Instance is one nginx this server runs.
@@ -247,7 +243,7 @@ type Data struct {
 	Apps      []App      `json:"apps"`
 	Pools     []Pool     `json:"pools"`
 	Certs     []Cert     `json:"certs"`
-	Accounts  []Account  `json:"accounts"`
+	Domains   []Domain   `json:"domains"`
 	Instances []Instance `json:"instances"`
 	Edges     []Edge     `json:"edges"`
 	FrontDoor string     `json:"frontDoor,omitempty"` // an instance id

@@ -6,7 +6,7 @@ import "github.com/amirhosseinbanaei/NgiTool/internal/paths"
 // number whenever a document's shape changes (edge case SYS-07).
 const (
 	ConfigSchema = 1
-	StateSchema  = 6
+	StateSchema  = 7
 )
 
 // Config is /etc/ngitool/config.json.
@@ -98,6 +98,43 @@ var (
 					a["legacyOverride"] = ov
 				}
 				delete(a, "overridePath")
+			}
+			return nil
+		},
+		// 6 → 7: DNS accounts are gone — NgiTool keeps no DNS credentials
+		// and never changes records. A domain keeps its zone certificates
+		// and gets "dns", the host it is on: cloudflare when its account
+		// was a Cloudflare one, else the account's kind (manual: other).
+		// Token files are left where they are (an edge stack's
+		// secrets/cloudflare.ini still serves certbot renewals).
+		6: func(doc map[string]any) error {
+			kinds := map[string]string{}
+			accts, _ := doc["dnsAccounts"].([]any)
+			for _, x := range accts {
+				if a, ok := x.(map[string]any); ok {
+					n, _ := a["name"].(string)
+					k, _ := a["kind"].(string)
+					kinds[n] = k
+				}
+			}
+			delete(doc, "dnsAccounts")
+			doms, _ := doc["domains"].([]any)
+			for _, x := range doms {
+				d, ok := x.(map[string]any)
+				if !ok {
+					continue
+				}
+				acct, _ := d["account"].(string)
+				switch k := kinds[acct]; {
+				case k == "manual":
+					d["dns"] = "other"
+				case k != "":
+					d["dns"] = k
+				case acct == "cloudflare" || d["zone"] != nil:
+					d["dns"] = "cloudflare"
+				}
+				delete(d, "account")
+				delete(d, "zone")
 			}
 			return nil
 		},

@@ -14,8 +14,6 @@ func TestCertbotPassThroughAllowsOnlyTheSafeSubset(t *testing.T) {
 		{"renew", "--force-renewal", "-n"},
 		{"delete", "--cert-name", "old.example.com"},
 		{"show_account"},
-		{"renew", "--cert-name", "example.com-zone", "--manual-auth-hook", "/usr/local/bin/ngitool dns acme-hook auth --account do"},
-		{"renew", "--manual-cleanup-hook=/usr/local/bin/ngitool dns acme-hook cleanup --account hz-main"},
 	}
 	for _, a := range ok {
 		if err := checkCertbotArgs(a); err != nil {
@@ -34,6 +32,8 @@ func TestCertbotPassThroughAllowsOnlyTheSafeSubset(t *testing.T) {
 		{"renew", "-c", "/tmp/cli.ini"},
 		{"renew", "--config", "/tmp/cli.ini"},
 		{"renew", "--manual-auth-hook", "x"},
+		{"renew", "--cert-name", "example.com-zone", "--manual-auth-hook", "/usr/local/bin/ngitool dns acme-hook auth --account do"},
+		{"renew", "--manual-cleanup-hook=/usr/local/bin/ngitool dns acme-hook cleanup --account hz-main"},
 		{"renew", "--manual-auth-hook", "/usr/local/bin/ngitool dns acme-hook cleanup --account do"},
 		{"renew", "--manual-auth-hook", "/usr/local/bin/ngitool dns acme-hook auth --account do; sh"},
 		{"renew", "--manual-auth-hook", "/usr/local/bin/ngitool dns acme-hook auth --account ../x"},

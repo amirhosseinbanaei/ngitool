@@ -244,7 +244,7 @@ func TestMappingOfEverySourceType(t *testing.T) {
 	if len(p.Drift) != 0 || len(p.Blockers()) != 0 {
 		t.Fatalf("drift %v blockers %+v", p.Drift, p.Blockers())
 	}
-	if n.EdgeAt(dir) == nil || len(n.Certs) != 4 || len(n.Domains) != 1 || n.Domains[0].Zone.ID != "zone-0001" {
+	if n.EdgeAt(dir) == nil || len(n.Certs) != 4 || len(n.Domains) != 1 || n.Domains[0].DNS != "cloudflare" {
 		t.Fatalf("edge/certs/domains: %+v %+v %+v", n.Edges, n.Certs, n.Domains)
 	}
 	le := n.Cert(id, "example.com")

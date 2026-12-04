@@ -357,6 +357,33 @@ func Input(o InputOpts) (string, error) {
 	return final(), nil
 }
 
+// Paste asks for several lines of text, such as a PEM certificate: pasted
+// (newlines included), or typed with ctrl+j for a new line; enter confirms.
+func Paste(o InputOpts) (string, error) {
+	value := ""
+	field := huh.NewText().Title(title(o.Title)).Value(&value).Lines(6).CharLimit(64 << 10).ShowLineNumbers(false).ExternalEditor(false)
+	if o.Note != "" {
+		field.Description(o.Note)
+	}
+	if o.Placeholder != "" {
+		field.Placeholder(o.Placeholder)
+	}
+	if o.Validate != nil {
+		field.Validate(func(v string) error { return o.Validate(strings.TrimSpace(v)) })
+	}
+	summary := func() string {
+		v := strings.TrimSpace(value)
+		if o.Secret {
+			return answered(o.Title, "••••••")
+		}
+		return answered(o.Title, fmt.Sprintf("%d lines", strings.Count(v, "\n")+1))
+	}
+	if err := runField(field, nil, summary, func() string { return Muted("paste · ↵ confirm · esc back") }, nil); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(value), nil
+}
+
 // Confirm is a yes/no question.
 func Confirm(question, note string, def bool) (bool, error) {
 	v := def

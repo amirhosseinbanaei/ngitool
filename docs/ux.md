@@ -207,36 +207,37 @@ is a Plan block plus a Tree.
   instead.
 - **Access logs** (`edge logs`): the status code alone is coloured — 5xx
   `Err`, 4xx `Warn`, 3xx `Accent`, 2xx `OK`; with a host only its lines.
-- **Secrets**: a DNS account's token is asked with a masked input,
-  verified with its provider before it is kept, and never echoed, logged or
-  put in JSON output (`dns account ls --json` names the file, not its
-  content); off a terminal it comes from `--token-file`, or
-  `$CLOUDFLARE_API_TOKEN` for a Cloudflare account.
-- **DNS accounts** are named (`cf-main`, `do`), listed with kind, label,
-  domains and where the token comes from; an unsaved one (an edge stack's
-  cloudflare.ini, `$CLOUDFLARE_API_TOKEN`) shows as `(not saved)` with the
-  command that keeps it. `edge init` offers saved Cloudflare accounts in a
-  select before it asks for a token.
-- **Which account owns a zone** is asked only when two accounts see it
-  (CERT-09), once, and remembered; off a terminal the error names the
-  accounts and `--account`.
+- **No DNS credentials**: NgiTool never asks for a DNS token and never
+  changes a record. After a route is applied it prints one `Hint` naming
+  the record to make — `DNS: app.example.com need an A record →
+  203.0.113.10, proxied (orange cloud) in Cloudflare — NgiTool does not
+  change DNS`. `rm` names the hosts whose records can go.
+- **Which DNS a domain is on** is asked once per domain as a select —
+  "Which DNS is example.com on?" — with the host its public NS records name
+  preselected and the name servers in the note; the answer is recorded with
+  the domain. On Cloudflare a second select asks whether the host is
+  proxied (orange) or DNS only (grey). `--dns-host` and `--dns` answer both
+  off a terminal.
+- **Origin CA import**: the dashboard steps are printed as a numbered list
+  (SSL/TLS → Origin Server → Create Certificate, hostnames, 15 years, PEM,
+  Full (strict)); then two multi-line paste fields — certificate, private
+  key — each accepting the PEM or the path of a file holding it. The key's
+  field never echoes back into the summary line.
 - **Zone certificates**: route add says in one collapsed line which
   certificate it took — `✔ Certificate › example.com-zone-origin (zone
   certificate of example.com, origin)` — and asks only before issuing or
-  reissuing one (a Plan block: name, kind, names, DNS account, files).
+  importing or replacing one (a Plan block: name, kind, names, files).
   `cert consolidate` prints the plan as a table (ZONE, TRUST, CERTIFICATE,
   ROUTES), the routes that keep their certificate and why, and the
   certificates left unused; `--dry-run` ends there.
-- **Manual DNS** (no API): the record to make is printed as one `Key`
-  line — `create A app.example.org "203.0.113.10" (TTL 300)`.
 - **Kinds that cannot be used** stay in the certificate select, disabled
-  with the reason (no DNS account sees the zone, the account has no DNS API,
-  not a Cloudflare account, DNS-only host, no certbot on the host), so the
+  with the reason (the domain is on another DNS host, DNS-only host, a
+  wildcard over HTTP-01, no certbot on the host), so the
   user learns what would enable them.
 - **doctor** lists its DNS & certificates checks under their own
-  sub-heading: accounts (token and missing permissions), zone owners, routes
-  not on their zone's certificate, expiry within 21 days, stacks on the old
-  certbot mount (EDGE-07).
+  sub-heading: domains (DNS host recorded vs what the NS records say, Origin
+  CA off Cloudflare), routes not on their zone's certificate, expiry within
+  21 days.
 - **Removal** shows the cascade as a Plan block, then an Explain panel when
   more than the target goes; what becomes unused is a checklist with
   certificates pre-ticked, and what stays is named afterwards with the
@@ -296,8 +297,8 @@ classic menu (`ngitool menu`).
   terminal handed over (`tea.Exec`): the child clears the screen, prints
   `$ ngitool <args>`, runs its own prompts, and ends with `✔`/`✖ exit N` and
   "press any key to return to the dashboard". The dashboard then refreshes.
-  Destructive ones (`x`: route rm, app unlink, pool rm, cert rm, dns account
-  rm, instance release) open the confirm modal first. Ctrl-C inside a
+  Destructive ones (`x`: route rm, app unlink, pool rm, cert rm, domain rm,
+  instance release) open the confirm modal first. Ctrl-C inside a
   launched command stops only that command.
 - **Read-only.** Without root the header says `read-only · actions need
   root`, the footer says `read-only`, and every action that would change

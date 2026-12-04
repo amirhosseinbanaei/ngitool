@@ -14,6 +14,7 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/apply"
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
@@ -43,7 +44,7 @@ type routeOpts struct {
 	consistent, httpOnly, www, noWWW, noWebsocket, noBuffering      bool
 	strip, noStrip, upstreamVerify, connect, advanced               bool
 	keepalive                                                       int
-	dns, account                                                    string
+	dns, dnsHost, account                                           string
 	issue                                                           certAddOpts // --issue and its flags
 }
 
@@ -87,14 +88,16 @@ func routeAddCmd(e *env, edit bool) *cobra.Command {
 	fl.StringVar(&o.errorPage, "error-page", "", "page shown when every member is down (LB-11)")
 	fl.StringVar(&o.cert, "cert", "", "a certificate already on the instance, by name or path")
 	fl.StringVar(&o.issue.kind, "issue", "", "issue a new certificate: letsencrypt, origin, custom or self-signed")
-	fl.StringVar(&o.issue.challenge, "challenge", "", "--issue letsencrypt: http (HTTP-01) or dns (DNS-01 through the zone's DNS account)")
+	fl.StringVar(&o.issue.challenge, "challenge", "", "--issue letsencrypt: http (HTTP-01, the only one)")
 	fl.BoolVar(&o.issue.wildcard, "wildcard", false, "--issue: also *.<host>")
-	fl.StringVar(&o.issue.certFile, "cert-file", "", "--issue custom: the full chain PEM")
-	fl.StringVar(&o.issue.keyFile, "key-file", "", "--issue custom: the private key PEM")
+	fl.StringVar(&o.issue.certFile, "cert-file", "", "--issue origin|custom: the certificate (full chain) PEM")
+	fl.StringVar(&o.issue.keyFile, "key-file", "", "--issue origin|custom: the private key PEM")
 	fl.BoolVar(&o.issue.staging, "staging", false, "--issue letsencrypt: the staging CA")
 	fl.BoolVar(&o.issue.force, "force-preflight", false, "--issue letsencrypt: ask Let's Encrypt although the HTTP-01 preflight failed")
-	fl.StringVar(&o.dns, "dns", "", "DNS record for the host: proxied, dns-only or skip (through the zone's DNS account)")
-	fl.StringVar(&o.account, "account", "", "the DNS account that owns the host's zone (when more than one sees it, CERT-09)")
+	fl.StringVar(&o.dnsHost, "dns-host", "", "the DNS the host's domain is on: "+strings.Join(dnshost.Keys(), ", ")+" (default: the domain's, else detected)")
+	fl.StringVar(&o.dns, "dns", "", "on Cloudflare: proxied (orange cloud) or dns-only (grey) — how you set the record; NgiTool never changes DNS")
+	fl.StringVar(&o.account, "account", "", "")
+	_ = fl.MarkDeprecated("account", "NgiTool keeps no DNS accounts any more: use --dns-host")
 	fl.BoolVar(&o.httpOnly, "http-only", false, "no certificate: serve plain HTTP")
 	fl.StringVar(&o.http, "http", "", "port 80 with a certificate: redirect (default) or serve (RP-17)")
 	fl.BoolVar(&o.www, "www", false, "also serve www.<host> (RP-01)")
@@ -121,20 +124,18 @@ func routeAddCmd(e *env, edit bool) *cobra.Command {
 
 // draft is everything the wizard collected.
 type draft struct {
-	route     model.Route
-	pool      model.Pool
-	issued    *model.Cert // a certificate issued by this wizard run
-	home      *certHome
-	dnsZone   *model.Zone // the DNS step's zone, account and IP
-	dnsAcct   *dnsAcct
-	dnsIP     string
-	dnsDone   bool
-	owner     *dnsAcct // the account that owns the host's zone, when one does
-	ownerZone *model.Zone
-	zone      *zoneCertResult // the zone certificate the route uses (CERT-06)
-	reuse     bool            // pool already exists (--pool)
-	oldID     string          // edit: the route being replaced
-	oldPool   string
+	route    model.Route
+	pool     model.Pool
+	issued   *model.Cert // a certificate issued by this wizard run
+	home     *certHome
+	zoneName string          // the host's domain
+	dnsHost  string          // the DNS host it is on (dnshost key, "" unknown)
+	dnsIP    string          // this server's public IP, for the reminder
+	dnsShown bool            // the reminder was printed (before HTTP-01)
+	zone     *zoneCertResult // the zone certificate the route uses (CERT-06)
+	reuse    bool            // pool already exists (--pool)
+	oldID    string          // edit: the route being replaced
+	oldPool  string
 }
 
 func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit bool) error {
@@ -200,7 +201,7 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 		return err
 	}
 
-	// DNS (Cloudflare), then f–g. certificate and http mode
+	// the domain's DNS host, then f–g. certificate and http mode
 	if err := e.wizardDNS(cmd, o, st, in, d); err != nil {
 		return err
 	}
@@ -238,8 +239,15 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 		summary = "route edit " + d.route.ID
 	}
 	_, err = e.change(ctx, rep, in, o.txFlags, summary, []string{d.route.ID}, func(next *model.State) error {
+		if d.route.Path == "" && d.dnsHost != "" {
+			recordDomain(next, d.zoneName, d.dnsHost, in.ID)
+		}
 		if d.zone != nil {
-			recordZoneCert(next, d.zone, d.owner, d.ownerZone)
+			dns := ""
+			if d.zone.Trust == model.TrustOrigin {
+				dns = dnshost.Cloudflare
+			}
+			recordZoneCert(next, d.zone, dns)
 		} else if d.issued != nil {
 			next.RemoveCert(d.issued.Instance, d.issued.Name)
 			next.Certs = append(next.Certs, *d.issued)
@@ -255,7 +263,9 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 		}
 		return err
 	}
-	e.applyDNS(ctx, d, in)
+	if d.route.Path == "" && !d.dnsShown {
+		dnsReminder(d.route.Names(), d.dnsHost, d.route.DNS, d.dnsIP)
+	}
 	return nil
 }
 
@@ -684,10 +694,23 @@ func (e *env) newCertForRoute(cmd *cobra.Command, o *routeOpts, st *model.State,
 	if d.route.Path != "" {
 		names = []string{d.route.Host}
 	}
-	o.issue.account = o.account
-	rq, err := e.certRequest(ctx, st, h, names, d.route.DNS, &o.issue)
+	rq, err := e.certRequest(st, h, names, d.dnsHost, d.route.DNS, &o.issue)
 	if err != nil {
 		return err
+	}
+	// An Origin CA certificate is made once per domain: apex and wildcard,
+	// so every later host of the zone reuses it (CERT-06).
+	zoneWide := rq.Kind == certs.Origin && d.route.Path == "" && d.zoneName != ""
+	if zoneWide && o.issue.certFile != "" {
+		// an imported file: zone-wide only when it covers the zone
+		info, err := certs.InspectFile(o.issue.certFile)
+		zoneWide = err == nil && coversAll(info.Names, []string{d.zoneName, "*." + d.zoneName})
+	}
+	if zoneWide {
+		rq.Names = zoneNames(d.zoneName, names)
+		if o.issue.name == "" {
+			rq.Name = h.freeCertName(st, zoneCertName(d.zoneName, model.TrustOrigin))
+		}
 	}
 	ui.Plan("New certificate", [][2]string{{"Name", rq.Name}, {"Kind", certs.Label(rq.Kind, rq.Challenge)}, {"Names", strings.Join(rq.Names, ", ")}})
 	if ok, err := ui.Sure(e.yes, "Issue it now?", "the route is written after it exists; if that fails, the certificate is deleted again"); err != nil || !ok {
@@ -697,9 +720,9 @@ func (e *env) newCertForRoute(cmd *cobra.Command, o *routeOpts, st *model.State,
 		return err
 	}
 	// HTTP-01 is validated against DNS: the record must exist first.
-	if rq.Kind == certs.LetsEncrypt && rq.Challenge == certs.HTTP01 && d.dnsZone != nil {
-		e.applyDNS(ctx, d, in)
-		d.dnsDone = true
+	if rq.Kind == certs.LetsEncrypt && d.route.Path == "" {
+		dnsReminder(d.route.Names(), d.dnsHost, d.route.DNS, d.dnsIP)
+		d.dnsShown = true
 	}
 	c, err := e.issue(ctx, st, h, rq)
 	if err != nil {
@@ -707,6 +730,9 @@ func (e *env) newCertForRoute(cmd *cobra.Command, o *routeOpts, st *model.State,
 	}
 	d.issued, d.home = c, h
 	d.route.TLS = c.TLS()
+	if c.Kind == certs.Origin && d.zoneName != "" && coversAll(c.Names, []string{d.zoneName, "*." + d.zoneName}) {
+		d.zone = &zoneCertResult{Cert: c, Zone: d.zoneName, Trust: model.TrustOrigin, New: true}
+	}
 	return nil
 }
 
@@ -726,111 +752,72 @@ func serverIP(st *model.State, in *discover.Instance) string {
 	return ""
 }
 
-// wizardDNS is the DNS step, for whole-host routes whose zone a DNS
-// account sees: proxied (providers with a proxy), DNS only, or skip. A
-// manual account prints the record to create.
+// wizardDNS is the DNS step: which DNS the host's domain is on (the
+// domain's record, --dns-host, else asked with the host its NS records
+// name preselected) and, on Cloudflare, whether the record is proxied.
+// That only picks the certificate: NgiTool never changes DNS, it prints
+// the record to make.
 func (e *env) wizardDNS(cmd *cobra.Command, o *routeOpts, st *model.State, in *discover.Instance, d *draft) error {
 	ctx := cmd.Context()
 	r := &d.route
-	if r.Path != "" {
-		return nil
-	}
 	mode := o.dns
 	switch mode {
-	case "", model.DNSProxied, model.DNSOnly, model.DNSSkip:
+	case "", model.DNSProxied, model.DNSOnly:
+	case "skip":
+		mode = ""
 	default:
-		return &UsageError{Msg: "--dns is proxied, dns-only or skip"}
+		return &UsageError{Msg: "--dns is proxied or dns-only (how the Cloudflare record is set — NgiTool does not change DNS)"}
 	}
-	acct, zone, err := e.zoneOwner(ctx, st, r.Host, o.account)
-	if err != nil {
+	if err := dnsHostFlag(o.dnsHost); err != nil {
 		return err
 	}
-	d.owner, d.ownerZone = acct, zone
-	if acct == nil {
-		if mode != "" && mode != model.DNSSkip {
-			return &UsageError{Msg: "--dns " + mode + ": no DNS account sees the zone of " + r.Host + " (ngitool dns account add)"}
+	d.zoneName = zoneOf(st, r.Host)
+	d.dnsIP = serverIP(st, in)
+	if r.Path != "" {
+		// the host's own route already answered this
+		d.dnsHost = o.dnsHost
+		if dm := st.Domain(d.zoneName); dm != nil && d.dnsHost == "" {
+			d.dnsHost = dm.DNS
 		}
 		return nil
 	}
-	caps := acct.caps()
-	ip := serverIP(st, in)
-	if mode == "" {
-		switch {
-		case !ui.CanPrompt():
-			mode = firstNonEmpty(r.DNS, model.DNSSkip)
-		case ip == "":
-			ui.Warning("SERVER_IP is not set in the edge stack's .env — add the DNS record for " + r.Host + " yourself (or run ngitool edge init)")
-			mode = model.DNSSkip
-		default:
-			def := model.DNSOnly
-			if caps.Proxy && acct.DefaultProxied {
-				def = model.DNSProxied
-			}
-			var opts []ui.Option
-			if caps.Proxy {
-				opts = append(opts, ui.Option{Value: model.DNSProxied, Label: "Proxied (orange cloud)", Hint: "Cloudflare in front: caching, DDoS protection, hides this server's IP"})
-			}
-			switch {
-			case caps.Records:
-				opts = append(opts, ui.Option{Value: model.DNSOnly, Label: "DNS only", Hint: "visitors connect straight to this server"})
-			default:
-				opts = append(opts, ui.Option{Value: model.DNSOnly, Label: "Show the record to create", Hint: acct.label() + " has no DNS API: you make it at your DNS host"})
-			}
-			opts = append(opts, ui.Option{Value: model.DNSSkip, Label: "Leave DNS alone", Hint: "you manage the record yourself"})
-			v, err := ui.Select(ui.SelectOpts{Title: "DNS for " + r.Host, Note: "an A record → " + ip + " in zone " + zone.Name + " (account " + acct.label() + ")",
-				Default: firstNonEmpty(r.DNS, def), Options: opts})
-			if err != nil {
-				return err
-			}
-			mode = v
+	host := o.dnsHost
+	if dm := st.Domain(d.zoneName); host == "" && dm != nil {
+		host = dm.DNS
+	}
+	if host == "" && mode == model.DNSProxied {
+		host = dnshost.Cloudflare // only Cloudflare proxies
+	}
+	if host == "" {
+		var err error
+		if host, err = e.dnsHostOf(ctx, st, d.zoneName, ""); err != nil {
+			return err
 		}
 	}
-	if mode == model.DNSProxied && !caps.Proxy {
-		return &UsageError{Msg: "--dns proxied: " + acct.label() + " (" + acct.Kind + ") has no proxy — use --dns dns-only"}
-	}
-	if mode != model.DNSSkip && (zone == nil || ip == "") {
-		return errors.New("--dns " + mode + ": " + r.Host + " needs SERVER_IP in the edge stack's .env")
+	d.dnsHost = host
+	switch {
+	case host == dnshost.Cloudflare && mode == "" && ui.CanPrompt():
+		v, err := ui.Select(ui.SelectOpts{Title: "Is " + r.Host + " proxied by Cloudflare?", Note: "you set this on its A record in Cloudflare — it decides the certificate",
+			Default: firstNonEmpty(r.DNS, model.DNSProxied), Options: []ui.Option{
+				{Value: model.DNSProxied, Label: "Proxied (orange cloud)", Hint: "Cloudflare in front: an Origin CA certificate is enough"},
+				{Value: model.DNSOnly, Label: "DNS only (grey cloud)", Hint: "visitors connect straight here: Let's Encrypt"},
+			}})
+		if err != nil {
+			return err
+		}
+		mode = v
+	case host == dnshost.Cloudflare && mode == "":
+		mode = r.DNS
+	case host != dnshost.Cloudflare && host != "" && mode == model.DNSProxied:
+		return &UsageError{Msg: "--dns proxied: " + d.zoneName + " is on " + dnshost.Label(host) + ", not Cloudflare (--dns-host cloudflare if it moved)"}
+	case host != dnshost.Cloudflare && host != "":
+		mode = "" // proxied / grey cloud only exist on Cloudflare
 	}
 	r.DNS = mode
-	if mode != model.DNSSkip {
-		d.dnsZone, d.dnsAcct, d.dnsIP = zone, acct, ip
-	}
 	if note := certs.WildcardDepthNote(r.Host, st.DomainNames()); note != "" && certs.DomainOf(r.Host, st.DomainNames()) != "" {
 		ui.Warning(note)
 	}
 	return nil
-}
-
-// applyDNS points the route's host (and www) at SERVER_IP through the
-// zone's account; a manual account prints the records instead.
-func (e *env) applyDNS(ctx context.Context, d *draft, in *discover.Instance) {
-	if d.dnsZone == nil || d.dnsAcct == nil || d.dnsDone {
-		return
-	}
-	d.dnsDone = true
-	p, err := d.dnsAcct.provider()
-	if err != nil {
-		ui.Warning("DNS not changed: " + err.Error())
-		return
-	}
-	if !d.dnsAcct.caps().Records {
-		for _, h := range d.route.Names() {
-			_, err := p.UpsertA(ctx, *d.dnsZone, h, d.dnsIP, false)
-			printByHand(err)
-		}
-		return
-	}
-	for _, h := range d.route.Names() {
-		_ = ui.Task("DNS "+h+" → "+d.dnsIP+" ("+d.route.DNS+")", func(t *ui.TaskCtl) error {
-			res, err := p.UpsertA(ctx, *d.dnsZone, h, d.dnsIP, d.route.DNS == model.DNSProxied)
-			if err != nil {
-				ui.Warning("DNS not changed: " + err.Error())
-				return nil
-			}
-			t.Update("DNS " + h + " → " + d.dnsIP + " (" + d.route.DNS + ") " + ui.Muted(res+" · "+d.dnsAcct.label()))
-			return nil
-		})
-	}
 }
 
 func certHint(c certCand) string {
@@ -1082,8 +1069,12 @@ func printRoutePlan(d *draft, in *discover.Instance, edit bool) {
 	} else {
 		pairs = append(pairs, [2]string{"TLS", ui.Muted("none — HTTP only")})
 	}
-	if r.DNS != "" && r.DNS != model.DNSSkip {
-		pairs = append(pairs, [2]string{"DNS", r.DNS + ui.Muted("  Cloudflare A record, after the route is in place")})
+	if r.Path == "" && d.dnsHost != "" {
+		v := dnshost.Label(d.dnsHost)
+		if r.DNS != "" {
+			v += ", " + r.DNS
+		}
+		pairs = append(pairs, [2]string{"DNS", v + ui.Muted("  you make the record — NgiTool does not change DNS")})
 	}
 	if r.Path != "" && !p.Static() {
 		pairs = append(pairs, [2]string{"Path", map[bool]string{true: "stripped", false: "kept"}[r.Options.StripPrefix]})

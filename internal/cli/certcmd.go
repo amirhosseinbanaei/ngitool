@@ -13,7 +13,7 @@ import (
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
-	"github.com/amirhosseinbanaei/NgiTool/internal/dns"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
@@ -25,7 +25,7 @@ func certCmd(e *env) *cobra.Command {
 		Use:   "cert",
 		Short: "certificates: Let's Encrypt, Cloudflare Origin CA, custom, self-signed",
 		Long: "ls     every certificate NgiTool issued or imported, with days left\n" +
-			"add    issue one (Let's Encrypt HTTP-01 or DNS-01, Origin CA, self-signed) or import one (custom)\n" +
+			"add    issue one (Let's Encrypt, self-signed) or import one (Cloudflare Origin CA from the dashboard, custom)\n" +
 			"renew  certbot renew for Let's Encrypt certificates, then reload\n" +
 			"rm     remove one: move its routes to another certificate, or remove them too\n" +
 			"aop    Authenticated Origin Pulls: accept HTTPS only from Cloudflare\n" +
@@ -175,22 +175,21 @@ func registered(st *model.State, instance, certPath string) bool {
 // ── add ─────────────────────────────────────────────────────────────────────
 
 type certAddOpts struct {
-	instance, kind, challenge, name, certFile, keyFile, authenticator, webroot, email, account string
-	wildcard, staging, force                                                                   bool
+	instance, kind, challenge, name, certFile, keyFile, authenticator, webroot, email string
+	wildcard, staging, force                                                          bool
 }
 
 func (o *certAddOpts) add(c *cobra.Command) {
 	fl := c.Flags()
 	fl.StringVar(&o.kind, "kind", "", "letsencrypt, origin, custom or self-signed")
-	fl.StringVar(&o.challenge, "challenge", "", "Let's Encrypt: http (HTTP-01 on port 80) or dns (DNS-01 through the zone's DNS account)")
-	fl.BoolVar(&o.wildcard, "wildcard", false, "also *.<name> (DNS-01, Origin CA, self-signed)")
-	fl.StringVar(&o.certFile, "cert-file", "", "custom: the full chain PEM")
-	fl.StringVar(&o.keyFile, "key-file", "", "custom: the private key PEM (unencrypted)")
+	fl.StringVar(&o.challenge, "challenge", "", "Let's Encrypt: http (HTTP-01 on port 80, the only one)")
+	fl.BoolVar(&o.wildcard, "wildcard", false, "also *.<name> (Origin CA, custom, self-signed)")
+	fl.StringVar(&o.certFile, "cert-file", "", "origin, custom: the certificate (full chain) PEM")
+	fl.StringVar(&o.keyFile, "key-file", "", "origin, custom: the private key PEM (unencrypted)")
 	fl.BoolVar(&o.staging, "staging", false, "Let's Encrypt staging CA (test certificates, no rate limits)")
 	fl.StringVar(&o.authenticator, "authenticator", "", "host certbot: nginx (default) or webroot (CERT-05)")
 	fl.StringVar(&o.webroot, "webroot", "", "host certbot: the webroot nginx serves /.well-known/acme-challenge/ from")
 	fl.StringVar(&o.email, "email", "", "ACME email (default: the edge stack's ACME_EMAIL)")
-	fl.StringVar(&o.account, "account", "", "the DNS account that owns the zone (when more than one sees it, CERT-09)")
 }
 
 func certAddCmd(e *env) *cobra.Command {
@@ -198,15 +197,18 @@ func certAddCmd(e *env) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "add [name…]",
 		Short: "issue or import a certificate for one or more names",
-		Long: "Let's Encrypt runs certbot in the edge stack's certbot container (HTTP-01 through data/acme, or DNS-01\n" +
-			"through the zone's DNS account); HTTP-01 is checked first by fetching a test file from every name, so a wrong DNS\n" +
-			"record or a closed port 80 never spends Let's Encrypt's rate limit (CERT-01). On host nginx, certbot on\n" +
-			"the host is used (CERT-05). Self-signed and custom files go to data/certs/<name>/ with the key 0600.",
-		Example: "ngitool cert add example.com --kind letsencrypt --challenge http\n" +
-			"ngitool cert add example.com --wildcard --kind letsencrypt --challenge dns\n" +
+		Long: "Let's Encrypt runs certbot in the edge stack's certbot container (HTTP-01 through data/acme); every name\n" +
+			"is checked first by fetching a test file from it, so a wrong DNS record or a closed port 80 never spends\n" +
+			"Let's Encrypt's rate limit (CERT-01). On host nginx, certbot on the host is used (CERT-05).\n" +
+			"A Cloudflare Origin CA certificate is made in Cloudflare's dashboard (SSL/TLS → Origin Server) and imported:\n" +
+			"pasted on a terminal (the steps are shown), or --cert-file and --key-file. NgiTool keeps no DNS or\n" +
+			"Cloudflare credentials. Origin CA, self-signed and custom files go to data/certs/<name>/ with the key 0600.",
+		Example: "ngitool cert add example.com --kind letsencrypt\n" +
+			"ngitool cert add example.com --wildcard --kind origin\n" +
+			"ngitool cert add example.com --kind origin --cert-file origin.pem --key-file origin.key\n" +
 			"ngitool cert add test.example.com --kind self-signed --yes\n" +
 			"ngitool cert add shop.example.com --kind custom --cert-file fullchain.pem --key-file privkey.pem",
-		Annotations: map[string]string{annSynopsis: "add [name…] [--kind K] [--challenge http|dns] [--wildcard]"},
+		Annotations: map[string]string{annSynopsis: "add [name…] [--kind K] [--wildcard] [--cert-file F --key-file F]"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			rep := e.freshReport(ctx, true)
@@ -257,7 +259,12 @@ func certAddCmd(e *env) *cobra.Command {
 			if o.wildcard {
 				names = append(names, "*."+strings.TrimPrefix(names[0], "*."))
 			}
-			rq, err := e.certRequest(ctx, st, h, names, "", o)
+			zone := zoneOf(st, names[0])
+			dnsHost := ""
+			if d := st.Domain(zone); d != nil {
+				dnsHost = d.DNS
+			}
+			rq, err := e.certRequest(st, h, names, dnsHost, "", o)
 			if err != nil {
 				return err
 			}
@@ -279,6 +286,25 @@ func certAddCmd(e *env) *cobra.Command {
 				return err
 			}
 			ui.Done("certificate " + ui.Bold(c.Name) + " ready " + ui.Muted("("+strings.Join(c.Names, ", ")+")"))
+			if trust := trustOf(c.Kind); trust != "" && coversAll(c.Names, []string{zone, "*." + zone}) {
+				// It covers the whole zone: it becomes the zone certificate,
+				// and every new host of the zone uses it (CERT-06).
+				if err := e.withLock(ctx, true, func() error {
+					cur, err := model.Load(e.paths)
+					if err != nil {
+						return err
+					}
+					dns := ""
+					if c.Kind == certs.Origin {
+						dns = dnshost.Cloudflare
+					}
+					recordZoneCert(cur, &zoneCertResult{Cert: c, Zone: zone, Trust: trust, Adopted: true}, dns)
+					return model.Save(e.paths, cur)
+				}); err != nil {
+					return err
+				}
+				ui.Done("the " + trust + " zone certificate of " + ui.Bold(zone) + ui.Muted(" — new hosts of "+zone+" use it; existing ones: ngitool cert consolidate --zone "+zone))
+			}
 			ui.Hint("use it: ngitool route add <host> --cert " + c.Name)
 			return nil
 		},
@@ -304,97 +330,66 @@ func (e *env) saveCert(ctx context.Context, c model.Cert) error {
 }
 
 // certRequest turns flags (or answers) into an issue request: the kind
-// with its disabled reasons, the challenge, the name (cli/src/flows.mjs
-// pickCert). dnsMode is the route's DNS mode when known.
-func (e *env) certRequest(ctx context.Context, st *model.State, h *certHome, names []string, dnsMode string, o *certAddOpts) (issueReq, error) {
+// with its disabled reasons, the name (cli/src/flows.mjs pickCert).
+// dnsHost and dnsMode are where the names' domain has its DNS and, on
+// Cloudflare, whether the record is proxied ("" when unknown): an Origin CA
+// certificate works only behind Cloudflare's proxy (CERT-03).
+func (e *env) certRequest(st *model.State, h *certHome, names []string, dnsHost, dnsMode string, o *certAddOpts) (issueReq, error) {
 	host := strings.TrimPrefix(names[0], "*.")
 	rq := issueReq{Names: names, CertFile: o.certFile, KeyFile: o.keyFile, Staging: o.staging, Force: o.force,
 		Authenticator: o.authenticator, Webroot: o.webroot, Email: o.email}
-	acct, zone, err := e.zoneOwner(ctx, st, host, o.account)
-	if err != nil {
-		return rq, err
+	switch o.challenge {
+	case "", certs.HTTP01:
+	case certs.DNS01:
+		return rq, &UsageError{Msg: "--challenge dns is gone: NgiTool keeps no DNS credentials — use --challenge http, or import a wildcard (--kind origin on Cloudflare, --kind custom)"}
+	default:
+		return rq, &UsageError{Msg: "--challenge is http"}
 	}
-	rq.Acct, rq.Zone = acct, zone
-	caps := dns.Caps{}
-	if acct != nil {
-		caps = acct.caps()
-	}
-	noDNS01 := ""
-	switch {
-	case acct == nil:
-		noDNS01 = "needs a DNS account that sees " + certs.GuessDomain(host) + " (ngitool dns account add)"
-	case !caps.DNS01:
-		noDNS01 = "the zone's DNS account " + acct.label() + " has no DNS API"
-	}
-	noOrigin := ""
-	if !caps.OriginCA {
-		noOrigin = "needs a Cloudflare DNS account that sees " + certs.GuessDomain(host)
-	}
+	proxied := dnsHost == dnshost.Cloudflare && dnsMode != model.DNSOnly
 	kind := o.kind
-	ch := o.challenge
 	if kind == "" {
 		if err := ui.Need("certificate kind", "--kind letsencrypt|origin|custom|self-signed"); err != nil {
 			return rq, err
 		}
-		le := ui.Option{Value: "le:http", Label: "Let's Encrypt · HTTP", Hint: strings.Join(names, " + ") + " via certbot on port 80 — free, renews itself, no Cloudflare needed"}
+		le := ui.Option{Value: certs.LetsEncrypt, Label: "Let's Encrypt", Hint: strings.Join(names, " + ") + " via certbot on port 80 — free, trusted by browsers, renews itself"}
 		if dnsMode == model.DNSProxied {
 			le.Hint += " (proxied: needs \"Always Use HTTPS\" off for the first request)"
 		}
-		led := ui.Option{Value: "le:dns", Label: "Let's Encrypt · DNS", Hint: strings.Join(names, " + ") + " via certbot + the zone's DNS account — wildcards, works behind the proxy"}
-		if acct != nil && caps.DNS01 {
-			led.Hint += " (" + acct.label() + ")"
-		}
 		if h.noLetsEncrypt != "" {
-			le.Disabled, led.Disabled = h.noLetsEncrypt, h.noLetsEncrypt
-		} else if h.ed == nil {
-			led.Disabled = "DNS-01 runs from the edge stack's certbot"
-		} else if noDNS01 != "" {
-			led.Disabled = noDNS01
+			le.Disabled = h.noLetsEncrypt
 		}
 		for _, n := range names {
 			if strings.HasPrefix(n, "*.") && le.Disabled == "" {
 				le.Disabled = "HTTP-01 cannot issue wildcards"
 			}
 		}
-		orig := ui.Option{Value: certs.Origin, Label: "Cloudflare Origin CA", Hint: "15-year certificate, trusted only by Cloudflare"}
+		orig := ui.Option{Value: certs.Origin, Label: "Cloudflare Origin CA", Hint: "made in Cloudflare's dashboard and pasted here — 15 years, one for every host of " + certs.GuessDomain(host)}
 		switch {
+		case dnsHost != "" && dnsHost != dnshost.Cloudflare:
+			orig.Disabled = certs.GuessDomain(host) + " is on " + dnshost.Label(dnsHost) + ": only Cloudflare's proxy trusts it (CERT-03)"
 		case dnsMode == model.DNSOnly:
 			orig.Disabled = "browsers don't trust it — it needs the orange cloud (CERT-03)"
-		case noOrigin != "":
-			orig.Disabled = noOrigin
 		}
-		opts := []ui.Option{le, led, orig,
+		opts := []ui.Option{le, orig,
 			{Value: certs.Custom, Label: "Custom certificate", Hint: "import a full chain + private key you already have"},
 			{Value: certs.SelfSigned, Label: "Self-signed", Hint: "testing only — browsers and Cloudflare Full (strict) reject it (CERT-03)"}}
-		v, err := ui.Select(ui.SelectOpts{Title: "Certificate for " + strings.Join(names, ", "), Options: opts})
+		def := certs.LetsEncrypt
+		if proxied || le.Disabled != "" {
+			def = certs.Origin
+		}
+		v, err := ui.Select(ui.SelectOpts{Title: "Certificate for " + strings.Join(names, ", "), Options: opts, Default: def})
 		if err != nil {
 			return rq, err
 		}
-		switch v {
-		case "le:http":
-			kind, ch = certs.LetsEncrypt, certs.HTTP01
-		case "le:dns":
-			kind, ch = certs.LetsEncrypt, certs.DNS01
-		default:
-			kind = v
-		}
+		kind = v
 	}
 	switch kind {
 	case certs.LetsEncrypt:
-		if ch == "" {
-			// DNS-01 when the zone's account can do it, HTTP-01 when it cannot.
-			ch = certs.HTTP01
-			if caps.DNS01 && h.ed != nil {
-				ch = certs.DNS01
-			}
+	case certs.Origin:
+		if dnsHost != "" && dnsHost != dnshost.Cloudflare {
+			ui.Warning(certs.GuessDomain(host) + " is on " + dnshost.Label(dnsHost) + ": browsers reject an Origin CA certificate (CERT-03)")
 		}
-		if ch != certs.HTTP01 && ch != certs.DNS01 {
-			return rq, &UsageError{Msg: "--challenge must be http or dns"}
-		}
-		if ch == certs.DNS01 && noDNS01 != "" {
-			return rq, &UsageError{Msg: "--challenge dns " + noDNS01 + " — use --challenge http"}
-		}
-	case certs.Origin, certs.SelfSigned:
+	case certs.SelfSigned:
 	case certs.Custom:
 		if (rq.CertFile == "" || rq.KeyFile == "") && ui.CanPrompt() {
 			exists := func(v string) error {
@@ -417,8 +412,15 @@ func (e *env) certRequest(ctx context.Context, st *model.State, h *certHome, nam
 	if (kind == certs.Origin || kind == certs.SelfSigned) && dnsMode == model.DNSOnly {
 		ui.Warning(strings.Join(names, ", ") + " is not proxied: browsers reject a " + certs.Label(kind, "") + " certificate (CERT-03)")
 	}
-	rq.Kind, rq.Challenge = kind, ch
-	rq.Name = firstNonEmpty(o.name, h.freeCertName(st, host))
+	rq.Kind = kind
+	if kind == certs.LetsEncrypt {
+		rq.Challenge = certs.HTTP01
+	}
+	base := host
+	if z := certs.GuessDomain(host); kind == certs.Origin && coversAll(names, []string{z, "*." + z}) {
+		base = zoneCertName(z, model.TrustOrigin)
+	}
+	rq.Name = firstNonEmpty(o.name, h.freeCertName(st, base))
 	if err := certs.ValidName(rq.Name); err != nil {
 		return rq, &UsageError{Msg: err.Error()}
 	}

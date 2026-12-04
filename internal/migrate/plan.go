@@ -10,6 +10,7 @@ import (
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/compose"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dnshost"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
 )
@@ -137,19 +138,19 @@ func Map(l *Legacy, before *model.State, o Options) *Plan {
 		p.Rows = append(p.Rows, Row{Kind: "cert", Legacy: n, NgiTool: certs.Label(c.Type, c.Challenge) + ", files in place", Note: "until " + note})
 	}
 
-	// Domains keep their zone ids.
+	// Domains: a Cloudflare zone id means the domain is on Cloudflare.
 	for _, d := range sortedKeys(l.State.Domains) {
 		x := l.State.Domains[d]
 		md := model.Domain{Name: d, Instance: in, Cert: x.Cert, Added: firstNonEmpty(x.Added, now)}
 		if x.Zone != nil {
-			md.Zone = &model.Zone{ID: x.Zone.ID, Name: x.Zone.Name}
+			md.DNS = dnshost.Cloudflare
 		}
 		if next.Domain(d) == nil {
 			next.Domains = append(next.Domains, md)
 		}
-		zone := "no Cloudflare zone"
+		zone := "DNS host not known yet"
 		if x.Zone != nil {
-			zone = "zone " + x.Zone.Name
+			zone = "on Cloudflare"
 		}
 		p.Rows = append(p.Rows, Row{Kind: "domain", Legacy: d, NgiTool: "domain, cert " + firstNonEmpty(x.Cert, "none"), Note: zone})
 	}
