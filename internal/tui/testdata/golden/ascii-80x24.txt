@@ -1,0 +1,24 @@
+[2m+------------------------------------------------------------------------------+[m
+[2m|[m [1m<> NgiTool[m [2mv1.0.0[m                                             [2mupdated 2s ago[m [2m|[m
+[2m|[m [1mx 1 down[m  [1mx 1 detached[m  [1m! 1 lines missing[m  [1mx 1 expired[m  [1mx 1 DNS failing[m  ... [2m|[m
+[2m+------------------------------------------------------------------------------+[m
+ [7m 1 Overview [m [1m2[m [2mRoutes[m  [1m3[m [2mApps[m [2m 4 Pools [m [1m5[m [2mCerts[m  [1m6[m [2mDNS[m [2m 7 Edge [m[2m 8 Doctor [m      
++- [1mProblems[m[2m - 10[m --------------------------------------------------------------+
+|> x api.example.com/v1 is down (502)                                          |
+|  x app api is detached                                                       |
+|  x certificate status.example.org has expired                                |
+|  x DNS account do-main fails: DigitalOcean: Unable to authenticate you       |
+|  ! api.example.com/v1: apps without a base path redirect-loop on a path m... |
++----------------------------------------------------------------------- [2m1/10[m -+
+[2m+-[m [2mOverview[m [2m-------------------------------------------------------------------+[m
+[2m|[m [1mAt a glance[m                                                                  [2m|[m
+[2m|[m [2mRoutes     [m6  * 2 up[2m  [mx 1 down[2m  [m~ 1 stale[2m  [m[2mo 1 not checked[m[2m  [m[2m- 1 disabled[m     [2m|[m
+[2m|[m [2mApps       [m4  * 2 running[2m  [m! 1 lines missing[2m  [mx 1 detached                   [2m|[m
+[2m|[m [2mPools      [m3                                                                 [2m|[m
+[2m|[m [2mCerts      [m3  ! 1 expiring[2m  [mx 1 expired                                      [2m|[m
+[2m|[m [2mDNS        [m3  + 1 verified[2m  [mx 1 failing                                      [2m|[m
+[2m+-----------------------------------------------------------------------[m [2m6/15[m [2m-+[m
+[2m+------------------------------------------------------------------------------+[m
+[2m|[m [2m> type / for commands - or start typing to filter[m                            [2m|[m
+[2m+------------------------------------------------------------------------------+[m
+[2mjk move - 1-8 section - enter go - c check - / commands - ? help - q quit[m       

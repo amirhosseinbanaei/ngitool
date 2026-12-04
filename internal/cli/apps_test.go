@@ -44,6 +44,8 @@ func (f *dockerFake) Run(_ context.Context, name string, args []string, o execx.
 		return execx.Result{Stdout: f.ps}
 	case args[0] == "volume":
 		return execx.Result{Stdout: "shop_data\n"}
+	case args[0] == "builder":
+		return execx.Result{Stdout: "ID\tRECLAIMABLE\nTotal reclaimed space: 12MB\n"}
 	case strings.HasSuffix(j, "config --format json"):
 		return execx.Result{Stdout: f.config}
 	case strings.HasSuffix(j, "config --profiles"):
@@ -166,7 +168,7 @@ func TestAppActionsShowTheExactCommand(t *testing.T) {
 	run(t, e, buf, ExitUsage, "app", "restart", "shop") // off a terminal: --yes or nothing
 	out := run(t, e, buf, ExitOK, "app", "rebuild", "shop", "--no-cache", "--yes")
 	base := "docker compose -p shop --project-directory " + dir + " -f " + filepath.Join(dir, "compose.yaml")
-	for _, s := range []string{"What it does", "How to undo", "Will run:", base + " build --no-cache web", base + " up -d web", "skipped: db"} {
+	for _, s := range []string{"What it does", "How to undo", "Will run:", base + " build --no-cache web", "docker builder prune -f", base + " up -d web", "skipped: db", "Build cache pruned: 12MB reclaimed"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("rebuild lacks %q:\n%s", s, out)
 		}
@@ -176,6 +178,25 @@ func TestAppActionsShowTheExactCommand(t *testing.T) {
 	}
 	if !strings.Contains(out, "web") || !strings.Contains(out, "container Recreated") {
 		t.Errorf("streamed output with the service prefix:\n%s", out)
+	}
+	// The prune: dangling by default, the flag and config.json choose
+	// otherwise, never without --no-cache.
+	if got := f.ran("docker builder prune"); len(got) != 1 || got[0] != "docker builder prune -f" {
+		t.Errorf("dangling prune after --no-cache: %v", got)
+	}
+	run(t, e, buf, ExitOK, "app", "rebuild", "shop", "--no-cache", "--prune", "off", "--yes")
+	run(t, e, buf, ExitOK, "app", "rebuild", "shop", "--yes")
+	if len(f.ran("docker builder prune")) != 1 {
+		t.Errorf("pruned without --no-cache or with --prune off: %v", f.ran("docker builder prune"))
+	}
+	run(t, e, buf, ExitUsage, "app", "rebuild", "shop", "--no-cache", "--prune", "everything", "--yes")
+	touchFile(t, e.paths.Config, `{"schema":1,"pruneAfterNoCache":"all"}`)
+	if _, err := os.Stat(e.paths.Config); err != nil {
+		t.Fatal(err)
+	}
+	run(t, e, buf, ExitOK, "app", "rebuild", "shop", "--no-cache", "--yes")
+	if len(f.ran("docker builder prune -a -f")) != 1 {
+		t.Errorf("config.json pruneAfterNoCache all: %v", f.ran("docker builder prune"))
 	}
 	out = run(t, e, buf, ExitOK, "app", "pull", "shop", "--yes")
 	if !strings.Contains(out, base+" pull db") || !strings.Contains(out, "skipped: web") {
@@ -203,17 +224,40 @@ func TestAttachRouteDriftFixUnlink(t *testing.T) {
 	e, buf, conf, dir, f := appWorld(t)
 	run(t, e, buf, ExitOK, "app", "link", dir, "--name", "shop")
 	run(t, e, buf, ExitOK, "instance", "adopt", "ctr:front", "--yes")
+	file := filepath.Join(dir, "compose.yaml")
+	orig, _ := os.ReadFile(file)
 
-	// The service shares no network with the front: --connect attaches it
-	// through the override and recreates only it (DOCK-16: the alias).
+	// The service shares no network with the front: --connect adds the
+	// network lines to compose.yaml and recreates only web (DOCK-16: the alias).
 	out := run(t, e, buf, ExitOK, "route", "add", "shop.example.com", "--to", "app:shop/web:3000", "--connect", "--yes")
-	ov := filepath.Join(e.paths.Overrides, "shop.yaml")
-	body, err := os.ReadFile(ov)
-	if err != nil || !strings.Contains(string(body), `aliases: ["shop-web"]`) || !strings.Contains(string(body), `"default": {}`) {
-		t.Fatalf("override: %v\n%s\n%s", err, body, out)
+	body, _ := os.ReadFile(file)
+	for _, s := range []string{"    networks:  # ngitool: edge network\n      default: {}  # ngitool\n      ngt_app:  # ngitool: edge network\n        aliases: [shop-web]  # ngitool\n",
+		"networks:  # ngitool: edge network\n  ngt_app:  # ngitool: edge network\n    name: app  # ngitool\n    external: true  # ngitool\n"} {
+		if !strings.Contains(string(body), s) {
+			t.Fatalf("compose.yaml lacks %q:\n%s\n%s", s, body, out)
+		}
 	}
-	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+filepath.Join(dir, "compose.yaml")+" -f "+ov+" up -d --no-deps web")) != 1 {
-		t.Errorf("recreate with the override: %v", f.calls)
+	for _, s := range []string{"Edit " + file, "+      ngt_app:  # ngitool: edge network", "docker compose up -d", "commit the change"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("attach output lacks %q:\n%s", s, out)
+		}
+	}
+	if ents, _ := os.ReadDir(e.paths.Overrides); len(ents) != 0 {
+		t.Errorf("an override was written: %v", ents)
+	}
+	bk, _ := os.ReadDir(e.composeBackups("shop"))
+	if len(bk) != 1 {
+		t.Errorf("one backup: %v", bk)
+	} else if b, _ := os.ReadFile(filepath.Join(e.composeBackups("shop"), bk[0].Name())); string(b) != string(orig) {
+		t.Error("the backup is not the original")
+	}
+	// docker compose config -q: as it is, with the new content in a temp
+	// file beside the original, and after the write.
+	if checks := f.ran("docker compose -p shop --project-directory " + dir); len(filterSuffix(checks, " config -q")) != 3 || len(filterContains(checks, "/.compose.ngitool-check-")) != 1 {
+		t.Errorf("config -q checks: %v", checks)
+	}
+	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+file+" up -d --no-deps web")) != 1 {
+		t.Errorf("recreate with the project's own file only: %v", f.calls)
 	}
 	up, _ := os.ReadFile(filepath.Join(conf, "ngitool", "upstreams", "shop_example_com.conf"))
 	if !strings.Contains(string(up), "shop-web:3000") {
@@ -224,9 +268,41 @@ func TestAttachRouteDriftFixUnlink(t *testing.T) {
 	if m.Kind != model.KindService || m.App != "shop" || m.Ref != "shop/web" || m.Host != "shop-web" || m.Port != 3000 {
 		t.Errorf("member: %+v", m)
 	}
+	if at := st.App("shop").Attached["web"]; at.File != file || at.Key != "ngt_app" || at.Alias != "shop-web" {
+		t.Errorf("attachment: %+v", at)
+	}
 
-	// A plain docker compose up drops the override (DOCK-07).
-	f.ps = "shop-web-1\tshop-web\trunning\tUp\tshop_default\t\tshop\tweb\t" + dir + "\t" + filepath.Join(dir, "compose.yaml") + "\n"
+	// A plain docker compose up with the project's file: still on the
+	// network, so not detached.
+	onNet := "shop-web-1\tshop-web\trunning\tUp\tshop_default,app\t\tshop\tweb\t" + dir + "\t" + file + "\n"
+	f.ps = onNet
+	if out := run(t, e, buf, ExitOK, "app", "ls"); strings.Contains(out, "detached") || !strings.Contains(out, "ok") {
+		t.Errorf("a plain up keeps it on the network:\n%s", out)
+	}
+
+	// DOCK-07: the marked lines are gone (a git checkout) — app fix puts
+	// them back; the container is on the network, nothing is recreated.
+	if err := os.WriteFile(file, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out = run(t, e, buf, ExitOK, "app", "ls")
+	if !strings.Contains(out, "lines missing") || !strings.Contains(out, "git checkout") || !strings.Contains(out, "ngitool app fix shop") {
+		t.Errorf("ls must flag the missing lines:\n%s", out)
+	}
+	if r := checkApps(context.Background(), e); r.Status != ui.StatusWarn || !strings.Contains(r.Fix, "app fix shop") || !strings.Contains(r.Detail, "DOCK-07") {
+		t.Errorf("doctor: %+v", r)
+	}
+	recreates := len(f.ran("docker compose -p shop --project-directory " + dir + " -f " + file + " up -d --force-recreate"))
+	out = run(t, e, buf, ExitOK, "app", "fix", "--yes")
+	if body, _ := os.ReadFile(file); !compose.HasNetwork(body, "web", "app", "shop-web") || !strings.Contains(out, "nothing to recreate") {
+		t.Errorf("fix re-adds the lines:\n%s\n%s", body, out)
+	}
+	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+file+" up -d --force-recreate")) != recreates {
+		t.Error("fix recreated a service that is on its network")
+	}
+
+	// Off the network now: detached, its routes 502 — fix recreates it.
+	f.ps = "shop-web-1\tshop-web\trunning\tUp\tshop_default\t\tshop\tweb\t" + dir + "\t" + file + "\n"
 	out = run(t, e, buf, ExitOK, "app", "ls")
 	if !strings.Contains(out, "detached") || !strings.Contains(out, "its routes return 502") || !strings.Contains(out, "ngitool app fix shop") {
 		t.Errorf("ls must flag the detached app:\n%s", out)
@@ -238,10 +314,10 @@ func TestAttachRouteDriftFixUnlink(t *testing.T) {
 		t.Errorf("doctor: %+v", r)
 	}
 	out = run(t, e, buf, ExitOK, "app", "fix", "--yes")
-	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+filepath.Join(dir, "compose.yaml")+" -f "+ov+" up -d --force-recreate --no-deps web")) != 1 {
+	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+file+" up -d --force-recreate --no-deps web")) != 1 {
 		t.Errorf("fix: %v\n%s", f.calls, out)
 	}
-	f.ps = "shop-web-1\tshop-web\trunning\tUp\tshop_default,app\t\tshop\tweb\t" + dir + "\t" + filepath.Join(dir, "compose.yaml") + "," + ov + "\n"
+	f.ps = onNet
 	if out := run(t, e, buf, ExitOK, "app", "fix"); !strings.Contains(out, "no app is detached") {
 		t.Errorf("after fix:\n%s", out)
 	}
@@ -257,17 +333,177 @@ func TestAttachRouteDriftFixUnlink(t *testing.T) {
 		}
 	}
 
-	// unlink: the cascade (route + its pool), then the override goes.
+	// unlink: the cascade (route + its pool), then NgiTool's lines leave
+	// compose.yaml: the file is the original again, byte for byte.
 	out = run(t, e, buf, ExitOK, "app", "unlink", "shop", "--yes", "--keep-running")
-	if !strings.Contains(out, "shop.example.com") || !strings.Contains(out, "Unlinked shop") {
+	if !strings.Contains(out, "shop.example.com") || !strings.Contains(out, "Unlinked shop") || !strings.Contains(out, "NgiTool's lines removed") {
 		t.Errorf("unlink:\n%s", out)
 	}
 	st = loadState(t, e)
 	if st.App("shop") != nil || st.Route("shop.example.com") != nil || st.Pool("shop_example_com") != nil {
 		t.Errorf("after unlink: %+v %+v %+v", st.Apps, st.Routes, st.Pools)
 	}
-	if _, err := os.Stat(ov); !os.IsNotExist(err) {
-		t.Errorf("override left behind: %v", err)
+	if body, _ := os.ReadFile(file); string(body) != string(orig) {
+		t.Errorf("unlink left lines behind:\n%s", body)
+	}
+}
+
+func filterSuffix(xs []string, suf string) []string {
+	var out []string
+	for _, x := range xs {
+		if strings.HasSuffix(x, suf) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func filterContains(xs []string, sub string) []string {
+	var out []string
+	for _, x := range xs {
+		if strings.Contains(x, sub) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// attach then detach: the compose file is the original again; detach is
+// refused while routes reach the service.
+func TestAppAttachDetach(t *testing.T) {
+	e, buf, _, dir, f := appWorld(t)
+	run(t, e, buf, ExitOK, "app", "link", dir, "--name", "shop")
+	file := filepath.Join(dir, "compose.yaml")
+	orig, _ := os.ReadFile(file)
+	run(t, e, buf, ExitUsage, "app", "attach", "shop", "web", "--network", "edge", "--how", "override", "--yes")
+	run(t, e, buf, ExitOK, "app", "attach", "shop", "web", "--network", "edge", "--later", "--yes")
+	if body, _ := os.ReadFile(file); !compose.HasNetwork(body, "web", "edge", "shop-web") {
+		t.Fatalf("attach:\n%s", body)
+	}
+	// Off a terminal without --yes the edit is not written.
+	run(t, e, buf, ExitUsage, "app", "detach", "shop", "web")
+	if body, _ := os.ReadFile(file); !compose.HasNetwork(body, "web", "edge", "shop-web") {
+		t.Fatal("detach wrote without --yes")
+	}
+	out := run(t, e, buf, ExitOK, "app", "detach", "shop", "web", "--yes")
+	if body, _ := os.ReadFile(file); string(body) != string(orig) {
+		t.Errorf("detach:\n%s\n%s", body, out)
+	}
+	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+file+" up -d --force-recreate --no-deps web")) != 1 {
+		t.Errorf("recreated so it leaves the network: %v", f.calls)
+	}
+	if _, ok := loadState(t, e).App("shop").Attached["web"]; ok {
+		t.Error("still attached in state")
+	}
+	run(t, e, buf, ExitUsage, "app", "detach", "shop", "web", "--yes") // not attached
+	// A file NgiTool will not edit: refused with the snippet to paste.
+	touchFile(t, file, "x-base: &base\n  restart: always\nservices:\n  web:\n    <<: *base\n    image: shop-web\n  db:\n    image: postgres:17\n")
+	out = run(t, e, buf, ExitFail, "app", "attach", "shop", "web", "--network", "edge", "--later", "--yes")
+	if !strings.Contains(out, "merge key") || !strings.Contains(out, "aliases: [shop-web]") {
+		t.Errorf("refusal with the snippet:\n%s", out)
+	}
+}
+
+// Apps still on an override file: link keeps a label's override apart,
+// doctor warns, app inline --dry-run prints every diff and changes
+// nothing, app inline moves the lines and deletes the overrides.
+func TestAppInlineLegacyOverrides(t *testing.T) {
+	e, buf, _, dir, f := appWorld(t)
+	file := filepath.Join(dir, "compose.yaml")
+	// shop: prompt 4's override, named by the running containers' label.
+	ov := filepath.Join(e.paths.Overrides, "shop.yaml")
+	touchFile(t, ov, `# Managed by NgiTool — the override of app "shop".
+# ngitool: {"app":"shop","services":{"web":{"network":"edge","alias":"shop-web","keys":["default"]}}}
+services:
+  "web":
+    networks:
+      "default": {}
+      "ngt_edge":
+        aliases: ["shop-web"]
+networks:
+  "ngt_edge":
+    name: "edge"
+    external: true
+`)
+	f.ps = "shop-web-1\tshop-web\trunning\tUp\tshop_default,edge\t\tshop\tweb\t" + dir + "\t" + file + "," + ov + "\n"
+	out := run(t, e, buf, ExitOK, "app", "link", dir, "--name", "shop")
+	a := loadState(t, e).App("shop")
+	if a == nil || a.LegacyOverride != ov || len(a.Files) != 1 || !strings.Contains(out, "ngitool app inline shop") {
+		t.Fatalf("link keeps the override apart: %+v\n%s", a, out)
+	}
+	// api: the legacy edge CLI's edge.override.yaml as the second -f, with
+	// key nginx_edge and an extra network of the project's.
+	api := filepath.Join(t.TempDir(), "api")
+	apiFile := filepath.Join(api, "compose.yaml")
+	apiSrc := "name: api\nservices:\n  api:\n    image: api:1  # pinned\n    networks:\n      - default\n      - internal\n\nnetworks:\n  internal: {}\n"
+	touchFile(t, apiFile, apiSrc)
+	legacy := filepath.Join(t.TempDir(), "apps", "api", "edge.override.yaml")
+	touchFile(t, legacy, "# Managed by edge\n# edge: {\"network\":\"edge\",\"services\":{\"api\":{\"alias\":\"api-api\",\"keys\":[\"default\",\"internal\"]}}}\nservices:\n  api:\n    networks:\n      default: {}\n      internal: {}\n      nginx_edge:\n        aliases: [api-api]\nnetworks:\n  nginx_edge:\n    name: edge\n    external: true\n")
+	st := loadState(t, e)
+	st.Apps = append(st.Apps, compose.App{Name: "api", Project: "api", WorkingDir: api, Files: []string{apiFile, legacy}, LinkedAt: "x",
+		Attached: map[string]compose.Attach{"api": {Network: "edge", Alias: "api-api", Keys: []string{"default", "internal"}}}})
+	if err := model.Save(e.paths, st); err != nil {
+		t.Fatal(err)
+	}
+	if r := checkOverrides(context.Background(), e); r.Status != ui.StatusWarn || !strings.Contains(r.Detail, "shop, api") || r.Fix != "ngitool app inline --all" {
+		t.Errorf("doctor: %+v", r)
+	}
+	// Every compose run still passes the override until then.
+	out = run(t, e, buf, ExitOK, "app", "restart", "api", "--yes")
+	if !strings.Contains(out, "-f "+legacy+" restart") || !strings.Contains(out, "ngitool app inline") {
+		t.Errorf("restart before inline:\n%s", out)
+	}
+
+	shopOrig, _ := os.ReadFile(file)
+	out = run(t, e, buf, ExitOK, "app", "inline", "--all", "--dry-run")
+	for _, s := range []string{"Edit " + file, "+      ngt_edge:  # ngitool: edge network", "Edit " + apiFile,
+		"+      nginx_edge:  # ngitool: edge network", `+      default: {}  # ngitool: was "      - default"`, "+  nginx_edge:  # ngitool: edge network", "dry run"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("dry run lacks %q:\n%s", s, out)
+		}
+	}
+	if b, _ := os.ReadFile(file); string(b) != string(shopOrig) {
+		t.Error("the dry run wrote compose.yaml")
+	}
+	if b, _ := os.ReadFile(apiFile); string(b) != apiSrc {
+		t.Error("the dry run wrote the api's file")
+	}
+	for _, p := range []string{ov, legacy} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("the dry run deleted %s", p)
+		}
+	}
+	if a := loadState(t, e).App("api"); len(a.Files) != 2 {
+		t.Errorf("the dry run changed state: %+v", a)
+	}
+
+	out = run(t, e, buf, ExitOK, "app", "inline", "--all", "--yes")
+	st = loadState(t, e)
+	for _, c := range []struct{ app, file, svc, alias string }{{"shop", file, "web", "shop-web"}, {"api", apiFile, "api", "api-api"}} {
+		a := st.App(c.app)
+		body, _ := os.ReadFile(c.file)
+		if a.LegacyOverride != "" || len(a.Files) != 1 || a.Attached[c.svc].File != c.file || !compose.HasNetwork(body, c.svc, "edge", c.alias) {
+			t.Errorf("%s after inline: %+v\n%s", c.app, a, body)
+		}
+	}
+	if st.App("api").Attached["api"].Key != "nginx_edge" {
+		t.Errorf("the legacy key is kept: %+v", st.App("api").Attached["api"])
+	}
+	for _, p := range []string{ov, legacy} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s not deleted: %v", p, err)
+		}
+	}
+	if !strings.Contains(out, "nothing recreated") || strings.Contains(out, "up -d --force-recreate") {
+		t.Errorf("inline recreates nothing:\n%s", out)
+	}
+	if r := checkOverrides(context.Background(), e); r.Status != ui.StatusOK {
+		t.Errorf("doctor after inline: %+v", r)
+	}
+	// Detach puts the person's list back exactly.
+	run(t, e, buf, ExitOK, "app", "detach", "api", "api", "--later", "--yes")
+	if b, _ := os.ReadFile(apiFile); string(b) != apiSrc {
+		t.Errorf("detach after inline:\n%s", b)
 	}
 }
 
@@ -288,7 +524,7 @@ func TestAppsMenuGroup(t *testing.T) {
 	for _, it := range items {
 		labels = append(labels, it.Label)
 	}
-	if strings.Join(labels, ",") != "Link,Scan,shop,List,Fix detached" {
+	if strings.Join(labels, ",") != "Link,Scan,shop,List,Fix detached,Inline old overrides" {
 		t.Errorf("apps menu: %v", labels)
 	}
 	if strings.Join(items[2].Args, " ") != "app menu shop" {
@@ -342,9 +578,11 @@ func TestRunArgsResetsRepeatableFlags(t *testing.T) {
 
 func TestExternalizeLinksCopiesAndMounts(t *testing.T) {
 	e, buf, _, dir, f := appWorld(t)
+	file := filepath.Join(dir, "compose.yaml")
+	touchFile(t, file, "services:\n  proxy:\n    image: nginx:alpine\n  web:\n    image: shop-web\n")
 	e.fixed.Instances = append(e.fixed.Instances, discover.Instance{ID: "compose:shop/proxy", Kind: discover.KindCompose, Name: "shop-proxy-1",
 		Container: "shop-proxy-1", Project: "shop", Service: "proxy", State: discover.StateRunning, WorkingDir: dir,
-		ComposeFile: []string{filepath.Join(dir, "compose.yaml")},
+		ComposeFile: []string{file},
 		Caps:        discover.Capabilities{Write: discover.Capability{Reason: "config is inside the image: no bind mount covers /etc/nginx/conf.d (CONF-06)"}}})
 	out := run(t, e, buf, ExitOK, "instance", "externalize", "compose:shop/proxy", "--yes")
 	dest := filepath.Join(e.paths.Externals, "shop")
@@ -352,18 +590,23 @@ func TestExternalizeLinksCopiesAndMounts(t *testing.T) {
 		t.Errorf("docker cp: %v\n%s", f.calls, out)
 	}
 	a := loadState(t, e).App("shop")
-	if a == nil || len(a.Mounts["proxy"]) != 1 || a.Mounts["proxy"][0].Target != "/etc/nginx" || a.Mounts["proxy"][0].ReadOnly {
+	if a == nil || len(a.Mounts["proxy"]) != 1 || a.Mounts["proxy"][0].Target != "/etc/nginx" || a.Mounts["proxy"][0].ReadOnly || a.Mounts["proxy"][0].File != file {
 		t.Fatalf("linked with a writable mount: %+v", a)
 	}
-	body, _ := os.ReadFile(a.Override)
-	if !strings.Contains(string(body), `source: "`+dest+`"`) || !strings.Contains(string(body), `target: "/etc/nginx"`) {
-		t.Errorf("override:\n%s", body)
+	body, _ := os.ReadFile(file)
+	if !strings.Contains(string(body), "    volumes:  # ngitool: externalized config\n      - type: bind  # ngitool: externalized config\n        source: \""+dest+"\"  # ngitool\n        target: \"/etc/nginx\"  # ngitool\n") {
+		t.Errorf("compose.yaml:\n%s", body)
 	}
-	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+filepath.Join(dir, "compose.yaml")+" -f "+a.Override+" up -d --no-deps proxy")) != 1 {
+	if len(f.ran("docker compose -p shop --project-directory "+dir+" -f "+file+" up -d --no-deps proxy")) != 1 {
 		t.Errorf("recreate: %v", f.calls)
 	}
 	if !strings.Contains(out, "ngitool instance adopt compose:shop/proxy") {
 		t.Errorf("next step:\n%s", out)
+	}
+	// unlink takes the mount lines out again.
+	run(t, e, buf, ExitOK, "app", "unlink", "shop", "--yes", "--keep-running")
+	if body, _ := os.ReadFile(file); string(body) != "services:\n  proxy:\n    image: nginx:alpine\n  web:\n    image: shop-web\n" {
+		t.Errorf("after unlink:\n%s", body)
 	}
 	// Not baked: refused with the reason.
 	run(t, e, buf, ExitFail, "instance", "externalize", "ctr:front", "--yes")

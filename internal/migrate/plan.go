@@ -39,9 +39,8 @@ type Row struct {
 
 // Options are what the mapping needs from the machine.
 type Options struct {
-	Instance    string // the edge instance id, edge:<dir>
-	Project     string // the stack's compose project
-	OverrideDir string // /var/lib/ngitool/overrides
+	Instance string // the edge instance id, edge:<dir>
+	Project  string // the stack's compose project
 	// ProjectOf is the compose project an app's containers run as (their
 	// label); "" when none run. The name: in the file or the folder is the
 	// fallback.
@@ -157,7 +156,7 @@ func Map(l *Legacy, before *model.State, o Options) *Plan {
 
 	// Apps: the same files, the override moved to NgiTool's directory.
 	appName := map[string]string{} // legacy app → NgiTool app
-	var recreate []string          // apps whose containers carry the legacy override
+	var inline []string            // apps that keep the legacy override until app inline
 	for _, a := range l.Apps {
 		if a.Broken != "" {
 			p.add(Warn, "DOCK-10", "apps/"+a.Name+": "+a.Broken+" — not linked; its routes keep their alias",
@@ -188,18 +187,18 @@ func Map(l *Legacy, before *model.State, o Options) *Plan {
 				svcs = append(svcs, svc)
 			}
 			sort.Strings(svcs)
-			ca.Override = compose.OverridePath(o.OverrideDir, name)
-			recreate = append(recreate, name)
-			note = "override: " + strings.Join(svcs, ", ") + " on " + a.Meta.Network + " → " + ca.Override
+			ca.LegacyOverride = a.Override
+			inline = append(inline, name)
+			note = "override: " + strings.Join(svcs, ", ") + " on " + a.Meta.Network + " — kept as the app's override until ngitool app inline " + name
 		}
 		next.Apps = append(next.Apps, ca)
 		appName[a.Name] = name
 		p.Apps = append(p.Apps, name)
 		p.Rows = append(p.Rows, Row{Kind: "app", Legacy: "apps/" + a.Name, NgiTool: "app " + name + " (project " + proj + ")", Note: note + " · " + a.Target})
 	}
-	if len(recreate) > 0 {
-		p.add(Note, "MIG-04", "apps started with the legacy override must be recreated once through ngitool app up "+strings.Join(recreate, " ")+
-			": their config_files label still names apps/<app>/edge.override.yaml, so the drift check calls them detached until then (DOCK-07)", "")
+	if len(inline) > 0 {
+		p.add(Note, "MIG-04", "apps "+strings.Join(inline, " ")+" keep apps/<app>/edge.override.yaml as their last -f; ngitool app inline "+strings.Join(inline, " ")+
+			" writes its network lines into each project's compose file, so a plain docker compose up keeps them on the network (DOCK-07)", "")
 	}
 
 	// Routes: sites, then paths.

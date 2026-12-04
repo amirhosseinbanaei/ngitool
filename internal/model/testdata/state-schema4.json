@@ -1,0 +1,47 @@
+{
+  "schema": 4,
+  "instances": [
+    {"id": "edge:/opt/example/edge", "kind": "edge", "layout": "edge", "root": "/etc/nginx/edge", "hostRoot": "/opt/example/edge/conf", "adoptedAt": "2026-10-01T00:00:00Z"}
+  ],
+  "pools": [
+    {"name": "app_example_com", "instance": "edge:/opt/example/edge", "method": "round_robin", "scheme": "http", "members": [{"kind": "container", "ref": "app", "host": "app", "port": 3000}]},
+    {"name": "api_example_com", "instance": "edge:/opt/example/edge", "method": "round_robin", "scheme": "http", "members": [{"kind": "container", "ref": "api", "host": "api", "port": 8080}]},
+    {"name": "shop_example_com", "instance": "edge:/opt/example/edge", "method": "round_robin", "scheme": "http", "members": [{"kind": "host-port", "port": 8081}]},
+    {"name": "blog_example_org", "instance": "edge:/opt/example/edge", "method": "round_robin", "scheme": "http", "members": [{"kind": "host-port", "port": 8082}]}
+  ],
+  "routes": [
+    {"id": "app.example.com", "instance": "edge:/opt/example/edge", "host": "app.example.com", "pool": "app_example_com", "enabled": true, "http": "redirect", "dns": "proxied",
+     "tls": {"name": "app.example.com", "cert": "/etc/edge-certs/app.example.com/fullchain.pem", "key": "/etc/edge-certs/app.example.com/privkey.pem", "names": ["app.example.com"]},
+     "options": {"websocket": true, "buffering": true}},
+    {"id": "api.example.com", "instance": "edge:/opt/example/edge", "host": "api.example.com", "pool": "api_example_com", "enabled": true, "http": "redirect",
+     "tls": {"name": "api.example.com", "cert": "/etc/edge-certs/api.example.com/fullchain.pem", "key": "/etc/edge-certs/api.example.com/privkey.pem", "names": ["api.example.com"]},
+     "options": {"websocket": true, "buffering": true}},
+    {"id": "shop.example.com", "instance": "edge:/opt/example/edge", "host": "shop.example.com", "pool": "shop_example_com", "enabled": true, "http": "redirect", "dns": "proxied",
+     "tls": {"name": "shop.example.com", "cert": "/etc/edge-certs/shop.example.com/fullchain.pem", "key": "/etc/edge-certs/shop.example.com/privkey.pem", "names": ["shop.example.com"], "aop": true},
+     "options": {"websocket": true, "buffering": true}},
+    {"id": "blog.example.org", "instance": "edge:/opt/example/edge", "host": "blog.example.org", "pool": "blog_example_org", "enabled": true, "http": "redirect",
+     "tls": {"name": "blog.example.org", "cert": "/etc/letsencrypt/live/blog.example.org/fullchain.pem", "key": "/etc/letsencrypt/live/blog.example.org/privkey.pem", "names": ["blog.example.org"]},
+     "options": {"websocket": true, "buffering": true}}
+  ],
+  "apps": [],
+  "certs": [
+    {"name": "app.example.com", "instance": "edge:/opt/example/edge", "kind": "origin", "names": ["app.example.com"],
+     "cert": "/etc/edge-certs/app.example.com/fullchain.pem", "key": "/etc/edge-certs/app.example.com/privkey.pem",
+     "hostCert": "/opt/example/edge/data/certs/app.example.com/fullchain.pem", "hostKey": "/opt/example/edge/data/certs/app.example.com/privkey.pem", "added": "2026-10-01T00:00:00Z"},
+    {"name": "api.example.com", "instance": "edge:/opt/example/edge", "kind": "origin", "names": ["api.example.com"],
+     "cert": "/etc/edge-certs/api.example.com/fullchain.pem", "key": "/etc/edge-certs/api.example.com/privkey.pem",
+     "hostCert": "/opt/example/edge/data/certs/api.example.com/fullchain.pem", "hostKey": "/opt/example/edge/data/certs/api.example.com/privkey.pem", "added": "2026-10-01T00:00:00Z"},
+    {"name": "shop.example.com", "instance": "edge:/opt/example/edge", "kind": "origin", "names": ["shop.example.com"], "aop": true,
+     "cert": "/etc/edge-certs/shop.example.com/fullchain.pem", "key": "/etc/edge-certs/shop.example.com/privkey.pem",
+     "hostCert": "/opt/example/edge/data/certs/shop.example.com/fullchain.pem", "hostKey": "/opt/example/edge/data/certs/shop.example.com/privkey.pem", "added": "2026-10-01T00:00:00Z"},
+    {"name": "blog.example.org", "instance": "edge:/opt/example/edge", "kind": "letsencrypt", "challenge": "http", "names": ["blog.example.org"], "certbot": "stack",
+     "cert": "/etc/letsencrypt/live/blog.example.org/fullchain.pem", "key": "/etc/letsencrypt/live/blog.example.org/privkey.pem",
+     "hostCert": "/opt/example/edge/data/letsencrypt/live/blog.example.org/fullchain.pem", "hostKey": "/opt/example/edge/data/letsencrypt/live/blog.example.org/privkey.pem", "added": "2026-10-01T00:00:00Z"}
+  ],
+  "domains": [
+    {"name": "example.com", "instance": "edge:/opt/example/edge", "zone": {"id": "0123456789abcdef0123456789abcdef", "name": "example.com"}, "cert": "app.example.com", "added": "2026-10-01T00:00:00Z"}
+  ],
+  "edges": [
+    {"dir": "/opt/example/edge", "project": "edge", "instance": "edge:/opt/example/edge", "added": "2026-10-01T00:00:00Z"}
+  ]
+}

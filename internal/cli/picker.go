@@ -273,7 +273,10 @@ func pickMembers(st *model.State, rep *discover.Report, in *discover.Instance, p
 					}
 					specs = append(specs, s)
 					more, err := ui.Confirm("Add another address?", "", false)
-					if err != nil || !more {
+					if err != nil {
+						return nil, err // Ctrl-C / Esc end the wizard, as every other prompt does
+					}
+					if !more {
 						break
 					}
 				}
@@ -311,8 +314,10 @@ func stripPort(spec string) string {
 	return spec
 }
 
-// pickPort ports cli/src/flows.mjs pickPort: one exposed port is used, more
-// are a select with "Another port…", none is a typed port.
+// pickPort: exposed ports are a select with "Another port…" (the first
+// pre-selected), none is a typed port. A single EXPOSE is not used
+// silently: an image may expose 3000 while the app listens on 3002, and
+// the route would answer 502 with nothing to say why.
 func pickPort(r pickRow) (int, error) {
 	ask := func() (int, error) {
 		s, err := ui.Input(ui.InputOpts{Title: "Port " + r.Label + " listens on", Placeholder: "3000", Validate: func(v string) error { _, err := model.ParsePort(v); return err }})
@@ -321,19 +326,12 @@ func pickPort(r pickRow) (int, error) {
 		}
 		return model.ParsePort(s)
 	}
-	switch len(r.Ports) {
-	case 0:
+	if len(r.Ports) == 0 {
 		return ask()
-	case 1:
-		ui.Hint(r.Label + " listens on " + strconv.Itoa(r.Ports[0]))
-		return r.Ports[0], nil
 	}
-	var opts []ui.Option
-	for _, p := range r.Ports {
-		opts = append(opts, ui.Option{Value: strconv.Itoa(p), Label: strconv.Itoa(p)})
-	}
-	opts = append(opts, ui.Option{Value: "other", Label: "Another port…"})
-	v, err := ui.Select(ui.SelectOpts{Title: "Which port of " + r.Label + "?", Options: opts})
+	opts := portOptions(r.Ports)
+	v, err := ui.Select(ui.SelectOpts{Title: "Which port of " + r.Label + "?", Note: "from the image's EXPOSE — check it is the port the app really listens on",
+		Options: opts, Default: opts[0].Value})
 	if err != nil {
 		return 0, err
 	}
@@ -341,6 +339,15 @@ func pickPort(r pickRow) (int, error) {
 		return ask()
 	}
 	return strconv.Atoi(v)
+}
+
+// portOptions are pickPort's rows: every exposed port, then "Another port…".
+func portOptions(ports []int) []ui.Option {
+	var opts []ui.Option
+	for _, p := range ports {
+		opts = append(opts, ui.Option{Value: strconv.Itoa(p), Label: strconv.Itoa(p)})
+	}
+	return append(opts, ui.Option{Value: "other", Label: "Another port…"})
 }
 
 // methodOptions explain each balancing method and when to use it.
@@ -391,7 +398,7 @@ func askMethod(p *model.Pool) error {
 // membersFromSpecs parses specs into members for an instance, filling
 // names (never IPs) and checking one scheme per pool (LB-16). Services of
 // linked apps are recorded with their app and, once attached, the alias
-// the app's override gives them (DOCK-16).
+// their network lines give them (DOCK-16).
 func membersFromSpecs(st *model.State, rep *discover.Report, in *discover.Instance, specs []string, p *model.Pool) error {
 	for _, s := range specs {
 		m, scheme, err := model.ParseMember(s)
@@ -410,6 +417,10 @@ func membersFromSpecs(st *model.State, rep *discover.Report, in *discover.Instan
 		model.ResolveMember(rep, in, &m)
 		if p.Member(m.Label()) >= 0 {
 			return errors.New(m.Label() + " is already in pool " + p.Name)
+		}
+		if d := duplicateOf(rep, *p, m); d != "" {
+			return errors.New(m.Label() + " reaches the same container and port as " + d + ", already in pool " + p.Name +
+				"\n  one member per target: a second entry only doubles its share of the traffic")
 		}
 		p.Members = append(p.Members, m)
 	}

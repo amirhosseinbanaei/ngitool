@@ -19,7 +19,7 @@ import (
 )
 
 // CacheFor is how long `instances`, `inspect` and `doctor` reuse a scan.
-// `scan` itself always scans (decision recorded in AGENTS.md).
+// `scan` itself always scans.
 const CacheFor = 60 * time.Second
 
 // newScanEnv is the machine to scan; tests replace it.

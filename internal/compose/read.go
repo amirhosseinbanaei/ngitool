@@ -58,18 +58,14 @@ type Project struct {
 	Files    []string `json:"files"`
 	Profiles []string `json:"profiles,omitempty"`
 	EnvFiles []string `json:"envFiles,omitempty"`
-	Override string   `json:"override,omitempty"` // NgiTool's file, always the last -f
 }
 
 // Args are the global arguments every compose call gets: explicit -p,
-// --project-directory and every -f, the override last (DOCK-02, DOCK-03).
+// --project-directory and every -f (DOCK-02, DOCK-03).
 func (p Project) Args() []string {
 	a := []string{"-p", p.Name, "--project-directory", p.Dir}
 	for _, f := range p.Files {
 		a = append(a, "-f", f)
-	}
-	if p.Override != "" {
-		a = append(a, "-f", p.Override)
 	}
 	for _, e := range p.EnvFiles {
 		a = append(a, "--env-file", e)

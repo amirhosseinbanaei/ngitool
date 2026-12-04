@@ -14,9 +14,11 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
 	"github.com/amirhosseinbanaei/NgiTool/internal/cloudflare"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dns"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
+	"github.com/amirhosseinbanaei/NgiTool/internal/paths"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 )
 
@@ -39,6 +41,11 @@ type issueReq struct {
 	Authenticator   string // host certbot: webroot or nginx
 	Webroot         string
 	Email           string
+	// Acct owns the zone of the names (Origin CA, DNS-01); Zone is it.
+	Acct *dnsAcct
+	Zone *model.Zone
+	// Expand: the certificate exists and gets more names (zone certificates).
+	Expand bool
 }
 
 // certHome is where an instance's certificates live.
@@ -52,7 +59,6 @@ type certHome struct {
 	stackOK         bool
 	adopted         *model.Adopted
 	instance        *discover.Instance
-	tokenDir        string // the stack whose secrets/cloudflare.ini is used
 }
 
 // homeOf works out where certificates of in go.
@@ -67,19 +73,12 @@ func (e *env) homeOf(ctx context.Context, st *model.State, in *discover.Instance
 		h.ed = ed
 		h.host, h.nginx = l.Certs(), edge.CertsIn
 		h.leHost, h.leNginx = filepath.Join(l.LE(), "live"), edge.LEIn+"/live"
-		h.tokenDir = ed.Dir
 		if b, err := e.composeBin(ctx); err == nil {
 			h.stack, h.stackOK = edge.Stack{Dir: ed.Dir, Project: ed.Project, Run: edgeRunner, Bin: b}, true
 		}
 		return h, nil
 	}
 	h.host, h.nginx = filepath.Join(a.HostRoot, "certs"), path.Join(a.Root, "certs")
-	for _, x := range st.Edges {
-		if edge.ReadToken(x.Dir) != "" {
-			h.tokenDir = x.Dir
-			break
-		}
-	}
 	switch in.Kind {
 	case discover.KindHost:
 		h.leHost, h.leNginx = "/etc/letsencrypt/live", "/etc/letsencrypt/live"
@@ -94,32 +93,22 @@ func (e *env) homeOf(ctx context.Context, st *model.State, in *discover.Instance
 	return h, nil
 }
 
-// token is the Cloudflare token for this instance's DNS and Origin CA:
-// its stack's secrets/cloudflare.ini, another stack's, or
-// $CLOUDFLARE_API_TOKEN. Never printed.
-func (h *certHome) token() string {
-	if h.tokenDir != "" {
-		if t := edge.ReadToken(h.tokenDir); t != "" {
-			return t
-		}
+// originClient is the Cloudflare client of an account that can make
+// Origin CA certificates.
+func originClient(a *dnsAcct) (*cloudflare.Client, error) {
+	if a == nil || !a.caps().OriginCA {
+		return nil, errors.New("a Cloudflare Origin CA certificate needs a Cloudflare DNS account that sees the zone\n" +
+			ui.SymArrow + " ngitool dns account add --kind cloudflare (token with Zone → SSL and Certificates → Edit)")
 	}
-	return os.Getenv("CLOUDFLARE_API_TOKEN")
-}
-
-// zoneFor is the Cloudflare zone of host: a domain's recorded zone, else
-// a lookup by longest suffix.
-func zoneFor(ctx context.Context, st *model.State, host, token string) *model.Zone {
-	if d := st.Domain(certs.DomainOf(host, st.DomainNames())); d != nil && d.Zone != nil {
-		return d.Zone
+	p, err := a.provider()
+	if err != nil {
+		return nil, err
 	}
-	if token == "" {
-		return nil
+	cf, ok := p.(*dns.Cloudflare)
+	if !ok {
+		return nil, errors.New("DNS account " + a.label() + " is not a Cloudflare account")
 	}
-	z, err := cloudflare.New(token).FindZone(ctx, host)
-	if err != nil || z == nil {
-		return nil
-	}
-	return &model.Zone{ID: z.ID, Name: z.Name}
+	return cf.C, nil
 }
 
 // freeCertName is a name free in state and on disk.
@@ -153,7 +142,15 @@ func (h *certHome) files(kind, name string) certs.Files {
 func (e *env) issue(ctx context.Context, st *model.State, h *certHome, rq issueReq) (*model.Cert, error) {
 	label := strings.Join(rq.Names, ", ")
 	now := time.Now()
+	if err := certs.ValidName(rq.Name); err != nil {
+		return nil, &UsageError{Msg: err.Error()}
+	}
 	f := h.files(rq.Kind, rq.Name)
+	for _, p := range []string{f.CertIn, f.KeyIn} {
+		if err := certs.SafePath(p); err != nil {
+			return nil, err
+		}
+	}
 	c := &model.Cert{Name: rq.Name, Instance: h.instance.ID, Kind: rq.Kind, Names: rq.Names,
 		Cert: f.CertIn, Key: f.KeyIn, HostCert: f.Cert, HostKey: f.Key, Added: model.Now(now)}
 	store := func(chain, key []byte) error {
@@ -190,16 +187,16 @@ func (e *env) issue(ctx context.Context, st *model.State, h *certHome, rq issueR
 		}
 		return c, ui.Task("Checking and storing the certificate", func(*ui.TaskCtl) error { return store(chain, key) })
 	case certs.Origin:
-		tok := h.token()
-		if tok == "" {
-			return nil, errors.New("a Cloudflare Origin CA certificate needs a Cloudflare token\n" + ui.SymArrow + " ngitool edge init (or $CLOUDFLARE_API_TOKEN), with Zone → SSL and Certificates → Edit")
+		cf, err := originClient(rq.Acct)
+		if err != nil {
+			return nil, err
 		}
-		return c, ui.Task("Creating a Cloudflare Origin CA certificate for "+label, func(*ui.TaskCtl) error {
+		return c, ui.Task("Creating a Cloudflare Origin CA certificate for "+label+ui.Muted(" (account "+rq.Acct.label()+")"), func(*ui.TaskCtl) error {
 			key, csr, err := certs.KeyAndCSR(rq.Names)
 			if err != nil {
 				return err
 			}
-			chain, err := cloudflare.New(tok).CreateOriginCert(ctx, rq.Names, string(csr))
+			chain, err := cf.CreateOriginCert(ctx, rq.Names, string(csr))
 			if err != nil {
 				return err
 			}
@@ -220,7 +217,7 @@ func (e *env) letsEncrypt(ctx context.Context, st *model.State, h *certHome, rq 
 	if h.ed != nil {
 		email = firstNonEmpty(email, edge.ReadEnv(h.ed.Dir)["ACME_EMAIL"])
 	}
-	is := certs.Issue{Name: rq.Name, Names: rq.Names, Challenge: c.Challenge, Email: email, Staging: rq.Staging}
+	is := certs.Issue{Name: rq.Name, Names: rq.Names, Challenge: c.Challenge, Email: email, Staging: rq.Staging, Expand: rq.Expand}
 	if c.Challenge == certs.HTTP01 {
 		for _, n := range rq.Names {
 			if strings.HasPrefix(n, "*.") {
@@ -234,16 +231,22 @@ func (e *env) letsEncrypt(ctx context.Context, st *model.State, h *certHome, rq 
 	label := strings.Join(rq.Names, ", ")
 	if h.ed != nil {
 		env := edge.ReadEnv(h.ed.Dir)
-		is.Webroot, is.Credentials, is.Propagation = edge.ACMEIn, edge.TokenIn, env["CF_PROPAGATION_SECONDS"]
-		if c.Challenge == certs.DNS01 && edge.ReadToken(h.ed.Dir) == "" {
-			return nil, errors.New("the DNS challenge needs a Cloudflare token — ngitool edge init, or --challenge http")
+		is.Webroot, is.Propagation = edge.ACMEIn, env["CF_PROPAGATION_SECONDS"]
+		if c.Challenge == certs.DNS01 {
+			if err := e.stackDNS01(h.ed.Dir, rq.Acct, &is); err != nil {
+				return nil, err
+			}
 		}
+		e.certbotReady(h.ed.Dir)
 		args, err := is.CertbotArgs()
 		if err != nil {
 			return nil, err
 		}
 		c.Certbot = "stack"
 		what := map[string]string{certs.HTTP01: "HTTP challenge", certs.DNS01: "DNS challenge, ~1 min"}[c.Challenge]
+		if c.Challenge == certs.DNS01 && rq.Acct != nil {
+			what += ", account " + rq.Acct.label()
+		}
 		var res execx.Result
 		err = ui.Task("Requesting a Let's Encrypt certificate for "+label+" ("+what+")", func(*ui.TaskCtl) error {
 			res = h.stack.Exec(ctx, append([]string{"run", "--rm", "--no-deps", "--entrypoint", "certbot", "certbot"}, args...)...)
@@ -263,7 +266,7 @@ func (e *env) letsEncrypt(ctx context.Context, st *model.State, h *certHome, rq 
 		is.Authenticator, is.Webroot = "webroot", rq.Webroot
 	}
 	if c.Challenge == certs.DNS01 {
-		return nil, errors.New("the DNS challenge runs from the edge stack's certbot (certbot/dns-cloudflare); on host nginx use --challenge http")
+		return nil, errors.New("the DNS challenge runs from the edge stack's certbot; on host nginx use --challenge http")
 	}
 	args, err := is.CertbotArgs()
 	if err != nil {
@@ -282,6 +285,58 @@ func (e *env) letsEncrypt(ctx context.Context, st *model.State, h *certHome, rq 
 		return nil, errors.New("certbot certonly failed (CERT-01)\n" + certs.ExplainCertbot(res.Stdout, res.Stderr))
 	}
 	return c, nil
+}
+
+// stackDNS01 prepares DNS-01 in an edge stack's certbot for the zone's
+// account: Cloudflare through certbot-dns-cloudflare with a per-account
+// credentials file (secrets/dns/<account>.ini, 0600), every other kind
+// through certbot --manual and the `ngitool dns acme-hook` hooks reading
+// secrets/dns/<account>.json. A stack still mounting only cloudflare.ini
+// can use only its own token (EDGE-07).
+func (e *env) stackDNS01(dir string, a *dnsAcct, is *certs.Issue) error {
+	if a == nil {
+		return errors.New("the DNS challenge needs a DNS account that sees the zone — ngitool dns account add, or --challenge http")
+	}
+	if !a.caps().DNS01 {
+		return errors.New("DNS account " + a.label() + " (" + a.Kind + ") has no DNS API: DNS-01 is not possible — use --challenge http")
+	}
+	l := edge.Layout{Dir: dir}
+	if a.Kind == "cloudflare" && a.stackDir == dir {
+		is.Credentials = edge.TokenIn // the stack's own cloudflare.ini: every mount has it
+		return nil
+	}
+	if edge.SecretsMount(dir) != "dir" {
+		return problemErr(model.Problem{Code: "EDGE-07", Msg: "this stack's certbot mounts only secrets/cloudflare.ini, so DNS account " + a.label() + " cannot be used for DNS-01",
+			Fix: "ngitool edge upgrade-assets --dir " + dir + " (or ngitool edge up), then try again"})
+	}
+	if a.implicit != "" {
+		return errors.New("the token in " + a.implicit + " is not written into the stack — save it as an account first: ngitool dns account add --kind " + a.Kind + " --token-file FILE")
+	}
+	tok, err := a.token()
+	if err != nil {
+		return err
+	}
+	if _, err := writeStackCopy(dir, a.DNSAccount, tok); err != nil {
+		return err
+	}
+	if a.Kind == "cloudflare" {
+		_, is.Credentials = l.DNSCopy(a.Name, ".ini")
+		return nil
+	}
+	is.AuthHook, is.CleanupHook = hookCommand("auth", a.Name), hookCommand("cleanup", a.Name)
+	return nil
+}
+
+// certbotReady records the binary certbot mounts (NGITOOL_BIN in .env)
+// before certbot runs in a stack.
+func (e *env) certbotReady(dir string) {
+	exe, err := paths.Executable()
+	if err != nil {
+		return
+	}
+	if err := edge.EnsureBinEnv(dir, exe); err != nil {
+		ui.Warning("could not record NGITOOL_BIN in " + edge.Layout{Dir: dir}.Env() + ": " + err.Error())
+	}
 }
 
 // preflight checks every name answers an HTTP-01 challenge here before
@@ -345,6 +400,7 @@ func (e *env) removeCertFiles(ctx context.Context, h *certHome, c model.Cert) er
 		case c.Certbot == "host":
 			res = certRunner.Run(ctx, "certbot", args, execx.Opts{Timeout: time.Minute})
 		case h.stackOK:
+			e.certbotReady(h.stack.Dir)
 			res = h.stack.Exec(ctx, append([]string{"run", "--rm", "--no-deps", "--entrypoint", "certbot", "certbot"}, args...)...)
 		default:
 			return errors.New("no certbot to delete " + c.Name + " with")

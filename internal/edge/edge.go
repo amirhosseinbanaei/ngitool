@@ -8,8 +8,9 @@
 //	<dir>/.ngitool-edge           marks the directory as an edge stack
 //	<dir>/conf/                   nginx config, mounted at /etc/nginx/edge
 //	<dir>/www/                    static sites, mounted at /var/www
-//	<dir>/data/{letsencrypt,certs,acme}/
+//	<dir>/data/{letsencrypt,letsencrypt-log,certs,acme}/
 //	<dir>/secrets/cloudflare.ini  the Cloudflare token (0600, dir 0700)
+//	<dir>/secrets/dns/            per-account token copies for certbot DNS-01
 //
 // nginx files of routes are not written here: internal/apply does that.
 package edge
@@ -34,9 +35,8 @@ import (
 //go:embed all:assets
 var assets embed.FS
 
-// DefaultDir is where `ngitool edge init` puts a new stack (open decision,
-// recorded in AGENTS.md): /root is private, and /opt is the conventional
-// place for a self-contained stack.
+// DefaultDir is where `ngitool edge init` puts a new stack: /root is
+// private, and /opt is the conventional place for a self-contained stack.
 const DefaultDir = "/opt/ngitool/edge"
 
 // DefaultProject is the compose project name of a new stack.
@@ -81,8 +81,12 @@ func (l Layout) LegacyState() string { return l.p("edge.json") }
 
 // Dirs are the directories a stack needs, empty or not.
 func (l Layout) Dirs() []string {
-	return []string{l.Sites(), l.Locations(), l.p("conf", "certs"), l.WWW(), l.LE(), l.Certs(), l.ACME()}
+	return []string{l.Sites(), l.Locations(), l.p("conf", "certs"), l.WWW(), l.LE(), l.LELog(), l.Certs(), l.ACME()}
 }
+
+// LELog is certbot's /var/log/letsencrypt on the host, so renewal logs
+// survive the certbot container being recreated.
+func (l Layout) LELog() string { return l.p("data", "letsencrypt-log") }
 
 // Asset is one embedded file of the stack.
 type Asset struct {
@@ -281,10 +285,7 @@ func ReadToken(dir string) string {
 // token writes the placeholder, so certbot's mount is always a file.
 func WriteToken(dir, token string) error {
 	l := Layout{dir}
-	if err := os.MkdirAll(l.Secrets(), 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(l.Secrets(), 0o700); err != nil {
+	if err := mkdirNoFollow(l.Secrets(), 0o700); err != nil {
 		return err
 	}
 	if token == "" {
@@ -292,7 +293,7 @@ func WriteToken(dir, token string) error {
 	}
 	body := "# Cloudflare API token — used by certbot (DNS-01) and by NgiTool (DNS records, Origin CA).\n" +
 		"dns_cloudflare_api_token = " + token + "\n"
-	return state.WriteFile(l.Token(), []byte(body), 0o600)
+	return writeNoFollow(l.Token(), []byte(body), 0o600)
 }
 
 // ── writing the stack ──────────────────────────────────────────────────────
@@ -456,4 +457,78 @@ func ListWWW(stackDir string, used map[string][]string) []WWWDir {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Dir < out[j].Dir })
 	return out
+}
+
+// ── certbot's secrets mount (EDGE-07) ──────────────────────────────────────
+
+// Mount lines of certbot in compose.yaml: before prompt 6 only the token
+// file, now the whole secrets/ directory plus the ngitool binary.
+const (
+	oldSecretsMount = "./secrets/cloudflare.ini:/secrets/cloudflare.ini:ro"
+	newSecretsMount = "./secrets:/secrets:ro"
+	BinIn           = "/usr/local/bin/ngitool" // the binary in the certbot container
+	BinEnv          = "NGITOOL_BIN"            // .env: the binary on the host
+)
+
+// SecretsMount says how a stack's compose.yaml mounts secrets into certbot:
+// "dir" (secrets/ and the binary), "file" (only cloudflare.ini — EDGE-07),
+// or "" when compose.yaml cannot be read.
+func SecretsMount(dir string) string {
+	b, err := os.ReadFile(Layout{dir}.Compose())
+	if err != nil {
+		return ""
+	}
+	return secretsMountOf(string(b))
+}
+
+func secretsMountOf(text string) string {
+	switch {
+	case strings.Contains(text, newSecretsMount) && strings.Contains(text, BinIn):
+		return "dir"
+	case strings.Contains(text, oldSecretsMount):
+		return "file"
+	}
+	return "file"
+}
+
+// UpgradeSecretsMount rewrites the old single-file mount line into the new
+// mounts (secrets/ and the binary), keeping the rest of a hand-edited
+// compose.yaml. ok is false when the line is not there.
+func UpgradeSecretsMount(text string) (string, bool) {
+	lines := strings.Split(text, "\n")
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if t != "- "+oldSecretsMount {
+			continue
+		}
+		ind := l[:len(l)-len(strings.TrimLeft(l, " "))]
+		repl := []string{
+			ind + "- " + newSecretsMount,
+			ind + "- type: bind",
+			ind + "  source: ${" + BinEnv + ":-" + BinIn + "}",
+			ind + "  target: " + BinIn,
+			ind + "  read_only: true",
+			ind + "  bind:",
+			ind + "    create_host_path: false",
+		}
+		out := append(append(append([]string{}, lines[:i]...), repl...), lines[i+1:]...)
+		return strings.Join(out, "\n"), true
+	}
+	return text, false
+}
+
+// EnsureBinEnv records the running binary in .env (NGITOOL_BIN) so the
+// certbot container mounts it; nothing is written when it is already
+// right. bin is paths.Executable().
+func EnsureBinEnv(dir, bin string) error {
+	if bin == "" || ReadEnv(dir)[BinEnv] == bin {
+		return nil
+	}
+	return WriteEnv(dir, [][2]string{{BinEnv, bin}})
+}
+
+// DNSCopy is where NgiTool writes an account's token for certbot in this
+// stack (secrets/dns/<account>.<ext>), and where certbot sees it.
+func (l Layout) DNSCopy(account, ext string) (host, in string) {
+	return l.p("secrets", "dns", account+ext), "/secrets/dns/" + account + ext
 }

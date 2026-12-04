@@ -7,15 +7,25 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned to major tags. TODO: pin each to a full commit SHA
+# (tag comment beside it) so a moved tag cannot change what runs here.
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
+      # The newest 1.27 patch, not the exact go.mod version: security fixes
+      # in the standard library (crypto/x509, net/http …) reach the build.
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.27.x"
+          check-latest: true
 
       - name: make check (gofmt, vet, test, build, size)
         run: make check
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

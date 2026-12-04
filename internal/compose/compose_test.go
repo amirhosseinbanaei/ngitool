@@ -299,7 +299,7 @@ func TestReadFailureAndRawFallback(t *testing.T) {
 
 func TestEnvScrubAndExplicitArgs(t *testing.T) {
 	rec := &recorder{}
-	p := Project{Name: "shop", Dir: "/srv/shop", Files: []string{"/srv/shop/compose.yaml", "/srv/shop/compose.prod.yaml"}, Override: "/var/lib/ngitool/overrides/shop.yaml", Profiles: []string{"tools"}}
+	p := Project{Name: "shop", Dir: "/srv/shop", Files: []string{"/srv/shop/compose.yaml", "/srv/shop/compose.prod.yaml"}, Profiles: []string{"tools"}}
 	_, _ = Read(context.Background(), rec, V2, p)
 	if rec.opts.Dir != "/srv/shop" {
 		t.Errorf("cwd: %q", rec.opts.Dir)
@@ -309,7 +309,7 @@ func TestEnvScrubAndExplicitArgs(t *testing.T) {
 		t.Errorf("DOCK-08: COMPOSE_PROJECT_NAME and COMPOSE_FILE must not reach compose: %v", env)
 	}
 	want := []string{"compose", "-p", "shop", "--project-directory", "/srv/shop", "-f", "/srv/shop/compose.yaml", "-f", "/srv/shop/compose.prod.yaml",
-		"-f", "/var/lib/ngitool/overrides/shop.yaml", "--profile", "tools", "config", "--format", "json"}
+		"--profile", "tools", "config", "--format", "json"}
 	if !reflect.DeepEqual(rec.args, want) {
 		t.Errorf("argv:\n got  %v\n want %v", rec.args, want)
 	}
@@ -336,59 +336,46 @@ func (r *recorder) Run(_ context.Context, name string, args []string, o execx.Op
 	return execx.Result{Stdout: `{"name":"shop","services":{}}`}
 }
 
-func TestOverrideRenderAndRoundTrip(t *testing.T) {
-	a := App{Name: "shop", Project: "shop", Attached: map[string]Attach{
-		"web": {Network: "edge", Alias: "shop-web", Keys: []string{"default", "back"}},
+// The project's own files only, a legacy override last until app inline;
+// the meta line of a prompt 4 override still reads back; names, never IPs.
+func TestComposeArgsAndLegacyOverride(t *testing.T) {
+	a := App{Name: "shop", Project: "shop", WorkingDir: "/srv/shop", Files: []string{"/srv/shop/compose.yaml"}, Attached: map[string]Attach{
+		"web": {Network: "edge", Alias: "shop-web", Keys: []string{"default", "back"}, File: "/srv/shop/compose.yaml", Key: "ngt_edge"},
 		"cms": {Network: "edge", Alias: "shop-cms", Keys: []string{"default"}, Manual: true},
-	}, Mounts: map[string][]Mount{"proxy": {{Source: "/var/lib/ngitool/externalized/shop", Target: "/etc/nginx", ReadOnly: true}}}}
-	got := RenderOverride(a)
-	want := `# Managed by NgiTool — the override of app "shop".
-# Passed as the last -f by every ` + "`ngitool app`" + ` command; the project's own compose files are never edited.
-# A plain ` + "`docker compose up`" + ` in the project leaves it out: run ` + "`ngitool app up shop`" + ` instead (DOCK-07).
-# ngitool: {"app":"shop","services":{"web":{"network":"edge","alias":"shop-web","keys":["default","back"]}},"mounts":{"proxy":[{"source":"/var/lib/ngitool/externalized/shop","target":"/etc/nginx","readOnly":true}]}}
-services:
-  "proxy":
-    volumes:
-      - type: bind
-        source: "/var/lib/ngitool/externalized/shop"
-        target: "/etc/nginx"
-        read_only: true
-  "web":
-    networks:
-      "default": {}
-      "back": {}
-      "ngt_edge":
-        aliases: ["shop-web"]
-networks:
-  "ngt_edge":
-    name: "edge"
-    external: true
-`
-	if got != want {
-		t.Errorf("override:\n%s\nwant:\n%s", got, want)
+	}}
+	if got := a.Compose().Files; !reflect.DeepEqual(got, []string{"/srv/shop/compose.yaml"}) {
+		t.Errorf("own files only: %v", got)
 	}
-	m, err := ParseMeta(got)
-	if err != nil || m.App != "shop" || m.Services["web"].Alias != "shop-web" || m.Mounts["proxy"][0].Target != "/etc/nginx" {
-		t.Errorf("round trip: %+v %v", m, err)
+	a.LegacyOverride = "/var/lib/ngitool/overrides/shop.yaml"
+	if got := a.Compose().Files; len(got) != 2 || got[1] != a.LegacyOverride {
+		t.Errorf("legacy override last: %v", got)
 	}
-	if _, ok := m.Services["cms"]; ok {
-		t.Error("a manual attachment is not in the override")
+	if got := a.Overrides("/var/lib/ngitool/overrides"); !reflect.DeepEqual(got, []string{a.LegacyOverride}) {
+		t.Errorf("overrides: %v", got)
+	}
+	b := App{Files: []string{"/p/compose.yaml", "/opt/edge/apps/shop/edge.override.yaml"}}
+	if got := b.Overrides("/var/lib/ngitool/overrides"); len(got) != 1 || !strings.HasSuffix(got[0], "edge.override.yaml") {
+		t.Errorf("legacy edge override in Files: %v", got)
+	}
+	if got := b.OwnFiles("/var/lib/ngitool/overrides"); !reflect.DeepEqual(got, []string{"/p/compose.yaml"}) {
+		t.Errorf("own files: %v", got)
+	}
+	m, err := ParseMeta("# ngitool: {\"app\":\"shop\",\"services\":{\"web\":{\"network\":\"edge\",\"alias\":\"shop-web\",\"keys\":[\"default\"]}}}\nservices: {}\n")
+	if err != nil || m.App != "shop" || m.Services["web"].Alias != "shop-web" {
+		t.Errorf("meta: %+v %v", m, err)
 	}
 	if _, err := ParseMeta("services: {}\n"); err == nil {
 		t.Error("a file NgiTool did not write must not parse")
 	}
-	// Names only, never an IP (DOCK-16).
-	for _, l := range strings.Split(got, "\n") {
-		if strings.Contains(l, "172.") || strings.Contains(l, "ipv4_address") {
-			t.Errorf("an address in the override: %s", l)
-		}
-	}
-	if !a.NeedsOverride() || (App{Attached: map[string]Attach{"x": {Manual: true}}}).NeedsOverride() {
-		t.Error("NeedsOverride")
-	}
 	snip := ManualSnippet("cms", a.Attached["cms"])
 	if !strings.Contains(snip, "ngt_edge:\n        aliases: [shop-cms]") || !strings.Contains(snip, "name: edge\n    external: true") {
 		t.Errorf("snippet:\n%s", snip)
+	}
+	// Names only, never an IP (DOCK-16).
+	src := "services:\n  web:\n    image: x\n"
+	ed, err := AddNetwork([]byte(src), NetSpec{Service: "web", Network: "edge", Alias: "shop-web"})
+	if err != nil || strings.Contains(string(ed.After), "ipv4_address") {
+		t.Errorf("an address in the edit: %v\n%s", err, ed.After)
 	}
 }
 
@@ -408,6 +395,10 @@ func TestStepsGolden(t *testing.T) {
 		{Recreate, Opts{NoDeps: true}, svc, [][]string{{"up", "-d", "--force-recreate", "--no-deps", "web"}}},
 		{Rebuild, Opts{}, svc, [][]string{{"build", "web"}, {"up", "-d", "web"}}},
 		{Rebuild, Opts{NoCache: true, PullBase: true, NoDeps: true}, svc, [][]string{{"build", "--no-cache", "--pull", "web"}, {"up", "-d", "--no-deps", "web"}}},
+		{Rebuild, Opts{NoCache: true, Prune: PruneDangling}, svc, [][]string{{"build", "--no-cache", "web"}, {"builder", "prune", "-f"}, {"up", "-d", "web"}}},
+		{Rebuild, Opts{NoCache: true, Prune: PruneAll}, svc, [][]string{{"build", "--no-cache", "web"}, {"builder", "prune", "-a", "-f"}, {"up", "-d", "web"}}},
+		{Rebuild, Opts{NoCache: true, Prune: PruneOff}, svc, [][]string{{"build", "--no-cache", "web"}, {"up", "-d", "web"}}},
+		{Rebuild, Opts{Prune: PruneDangling}, svc, [][]string{{"build", "web"}, {"up", "-d", "web"}}},
 		{Pull, Opts{}, []string{"db", "cache"}, [][]string{{"pull", "db", "cache"}, {"up", "-d", "db", "cache"}}},
 		{Stop, Opts{}, nil, [][]string{{"stop"}}},
 		{Stop, Opts{}, svc, [][]string{{"stop", "web"}}},
@@ -439,10 +430,19 @@ func TestStepsGolden(t *testing.T) {
 			t.Errorf("%s: explain panel incomplete", a.ID)
 		}
 	}
-	p := Project{Name: "shop", Dir: "/srv/my shop", Files: []string{"/srv/my shop/compose.yaml"}, Override: "/var/lib/ngitool/overrides/shop.yaml"}
-	line := CommandLine(V2, p, Steps(Rebuild, Opts{NoCache: true}, svc)[0])
-	if line != "docker compose -p shop --project-directory '/srv/my shop' -f '/srv/my shop/compose.yaml' -f /var/lib/ngitool/overrides/shop.yaml build --no-cache web" {
+	p := Project{Name: "shop", Dir: "/srv/my shop", Files: []string{"/srv/my shop/compose.yaml"}}
+	steps := Steps(Rebuild, Opts{NoCache: true, Prune: PruneDangling}, svc)
+	line := CommandLine(V2, p, steps[0])
+	if line != "docker compose -p shop --project-directory '/srv/my shop' -f '/srv/my shop/compose.yaml' build --no-cache web" {
 		t.Errorf("Will run: %s", line)
+	}
+	if got := CommandLine(V2, p, steps[1]); got != "docker builder prune -f" || Prog(V2, steps[1]) != "docker" || !reflect.DeepEqual(Argv(V2, p, steps[1]), []string{"builder", "prune", "-f"}) {
+		t.Errorf("prune step: %s", got)
+	}
+	for out, want := range map[string]string{"ID  RECLAIMABLE\nTotal reclaimed space: 1.2GB\n": "1.2GB", "Total:\t0B\n": "0B", "nothing\n": ""} {
+		if got := Reclaimed(out); got != want {
+			t.Errorf("Reclaimed(%q) = %q", out, got)
+		}
 	}
 	if got := Argv(Bin{Name: "docker-compose", V1: true}, p, []string{"stop"}); got[0] != "-p" {
 		t.Errorf("v1 argv: %v", got)
@@ -452,19 +452,34 @@ func TestStepsGolden(t *testing.T) {
 func TestDriftFromLabels(t *testing.T) {
 	dir := t.TempDir()
 	base := filepath.Join(dir, "compose.yaml")
-	touch(t, base)
-	ov := filepath.Join(dir, "shop.yaml")
-	a := App{Name: "shop", Project: "shop", WorkingDir: dir, Files: []string{base}, Override: ov,
-		Attached: map[string]Attach{"web": {Network: "edge", Alias: "shop-web", Keys: []string{"default"}}}}
-	good := []Ctr{{Name: "shop-web-1", Running: true, Project: "shop", Service: "web", ConfigFiles: []string{base, ov}, Networks: []string{"shop_default", "edge"}},
-		{Name: "shop-db-1", Running: true, Project: "shop", Service: "db", ConfigFiles: []string{base, ov}}}
-	if d := Check(a, good); d.Status != NetOK || d.Up != 2 {
+	src := "services:\n  web:\n    image: x\n  db:\n    image: y\n"
+	ed, err := AddNetwork([]byte(src), NetSpec{Service: "web", Network: "edge", Alias: "shop-web", Keys: []string{"default"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, ed.After, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prod := filepath.Join(dir, "compose.prod.yaml")
+	touch(t, prod)
+	a := App{Name: "shop", Project: "shop", WorkingDir: dir, Files: []string{base, prod},
+		Attached: map[string]Attach{"web": {Network: "edge", Alias: "shop-web", Keys: []string{"default"}, File: base, Key: ed.Key}}}
+	on := map[string][]string{"edge": {"shop-web", "shop-web-1"}}
+	good := []Ctr{{Name: "shop-web-1", Running: true, Project: "shop", Service: "web", ConfigFiles: []string{base, prod}, Networks: []string{"shop_default", "edge"}, Aliases: on},
+		{Name: "shop-db-1", Running: true, Project: "shop", Service: "db", ConfigFiles: []string{base, prod}}}
+	if d := Check(a, good); d.Status != NetOK || d.Up != 2 || d.Note != "" {
 		t.Errorf("ok: %+v", d)
 	}
-	plain := []Ctr{{Name: "shop-web-1", Running: true, Project: "shop", Service: "web", ConfigFiles: []string{base}, Networks: []string{"shop_default"}}}
-	d := Check(a, plain)
+	// A plain docker compose up with the base file alone: still on the
+	// network with the alias — a note, not detached.
+	plain := []Ctr{{Name: "shop-web-1", Running: true, Project: "shop", Service: "web", ConfigFiles: []string{base}, Networks: []string{"shop_default", "edge"}, Aliases: on}}
+	if d := Check(a, plain); d.Status != NetOK || d.Note != OtherFilesNote {
+		t.Errorf("plain docker compose up keeps it on the network: %+v", d)
+	}
+	off := []Ctr{{Name: "shop-web-1", Running: true, Project: "shop", Service: "web", ConfigFiles: []string{base, prod}, Networks: []string{"shop_default"}}}
+	d := Check(a, off)
 	if d.Status != NetDetached || !reflect.DeepEqual(d.Services, []string{"web"}) || !strings.Contains(d.Why, "502") {
-		t.Errorf("plain docker compose up (DOCK-07): %+v", d)
+		t.Errorf("off its network: %+v", d)
 	}
 	if d := Check(a, []Ctr{{Name: "shop-web-1", Project: "shop", Service: "web", ConfigFiles: []string{base}}}); d.Status != NetStopped {
 		t.Errorf("stopped: %+v", d)
@@ -476,6 +491,14 @@ func TestDriftFromLabels(t *testing.T) {
 	other := []Ctr{{Name: "copy-web-1", Running: true, Project: "copy", Service: "web", ConfigFiles: []string{base}}}
 	if d := Check(a, other); d.Status != NetStopped {
 		t.Errorf("another project: %+v", d)
+	}
+	// DOCK-07: the marked lines are gone (git checkout) — the container is
+	// still on the network until the next up.
+	if err := os.WriteFile(base, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d := Check(a, good); d.Status != NetLines || !reflect.DeepEqual(d.Lines, []string{"web"}) || !strings.Contains(d.Why, "git checkout") {
+		t.Errorf("lines gone (DOCK-07): %+v", d)
 	}
 	gone := a
 	gone.Files = []string{filepath.Join(dir, "moved.yaml")}

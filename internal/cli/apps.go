@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,7 +17,6 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
-	"github.com/amirhosseinbanaei/NgiTool/internal/state"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 )
 
@@ -31,13 +31,18 @@ func appCmd(e *env) *cobra.Command {
 		Long: "link       pick compose projects from a checklist of every one on this server, then serve one\n" +
 			"scan       the same checklist, linking several at once (--all: every root-owned one)\n" +
 			"ls, show   linked apps with their state and whether they are on their nginx network\n" +
-			"attach     put a service on an nginx network through NgiTool's override\n" +
+			"attach     put a service on an nginx network: marked lines in the project's compose file\n" +
+			"detach     take them out again\n" +
 			"up, restart, recreate, rebuild, pull, stop, down, logs, ps\n" +
 			"           each explained first, then the exact docker compose command, then its output\n" +
-			"fix        recreate a detached app with its override (DOCK-07)\n" +
+			"fix        re-add NgiTool's network lines and recreate what left the network (DOCK-07)\n" +
+			"inline     move an old override file into the project's compose file\n" +
 			"unlink     forget an app, with the routes that point at it\n\n" +
-			"Every compose run passes -p, --project-directory, every -f and NgiTool's override last, with\n" +
-			"COMPOSE_PROJECT_NAME and COMPOSE_FILE scrubbed. A project's own files are never edited.",
+			"Every compose run passes -p, --project-directory and every -f, with COMPOSE_PROJECT_NAME and\n" +
+			"COMPOSE_FILE scrubbed. NgiTool edits a project's compose file only to add or remove its own\n" +
+			"marked network (and externalized-config volume) lines: diff first, a backup kept, and\n" +
+			"docker compose config before and after. A plain docker compose up keeps attached services on\n" +
+			"their nginx network.",
 		Annotations: map[string]string{annGroup: "apps", annSynopsis: "app link|scan|ls|show|up|rebuild|…"},
 		Args:        noArgs,
 		RunE:        func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
@@ -46,7 +51,7 @@ func appCmd(e *env) *cobra.Command {
 	for _, a := range compose.Actions {
 		c.AddCommand(appActionCmd(e, a))
 	}
-	c.AddCommand(appFixCmd(e), appUnlinkCmd(e), appMenuCmd(e))
+	c.AddCommand(appDetachCmd(e), appFixCmd(e), appInlineCmd(e), appUnlinkCmd(e), appMenuCmd(e))
 	return c
 }
 
@@ -97,8 +102,8 @@ func pickApp(st *model.State, args []string, title string) (*compose.App, error)
 }
 
 // appMember fills a compose-service member that belongs to a linked app:
-// its app, its project/service ref and, once attached, the alias the
-// override gives it (DOCK-16).
+// its app, its project/service ref and, once attached, the alias its
+// network lines give it (DOCK-16).
 func appMember(st *model.State, m *model.Member) error {
 	if m.Kind != model.KindService {
 		return nil
@@ -122,23 +127,7 @@ func appMember(st *model.State, m *model.Member) error {
 	return nil
 }
 
-// writeOverride renders the app's override, or removes it when nothing
-// needs one any more. Only NgiTool's own file is ever written.
-func (e *env) writeOverride(a *compose.App) error {
-	if !a.NeedsOverride() {
-		if a.Override != "" {
-			if err := os.Remove(a.Override); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-		a.Override = ""
-		return nil
-	}
-	a.Override = compose.OverridePath(e.paths.Overrides, a.Name)
-	return state.WriteFile(a.Override, []byte(compose.RenderOverride(*a)), state.FileMode)
-}
-
-// updateApp changes one app under the lock and rewrites its override.
+// updateApp changes one app under the lock.
 func (e *env) updateApp(ctx context.Context, name string, fn func(a *compose.App) error) (*compose.App, error) {
 	var out compose.App
 	err := e.withLock(ctx, true, func() error {
@@ -151,9 +140,6 @@ func (e *env) updateApp(ctx context.Context, name string, fn func(a *compose.App
 			return errors.New("app " + name + " is no longer linked")
 		}
 		if err := fn(a); err != nil {
-			return err
-		}
-		if err := e.writeOverride(a); err != nil {
 			return err
 		}
 		out = *a
@@ -201,7 +187,11 @@ func appContainers(ctx context.Context) ([]compose.Ctr, error) {
 	if !execx.Has("docker") && appRunner == execx.System {
 		return nil, errors.New("docker is not installed")
 	}
-	return compose.Containers(ctx, appRunner)
+	cs, err := compose.Containers(ctx, appRunner)
+	if err == nil {
+		compose.WithAliases(ctx, appRunner, cs) // DOCK-07 judges by network + alias
+	}
+	return cs, err
 }
 
 // ---- ls / show -------------------------------------------------------------
@@ -211,10 +201,29 @@ type appJSON struct {
 	Drift    compose.Drift `json:"drift"`
 	Services []string      `json:"services"`
 	Routes   []string      `json:"routes"`
+	// Unverified: routes depend on the app, but nothing is attached, so
+	// nothing keeps its services on the instance's network (a plain
+	// `docker compose up` can drop them) and NgiTool cannot check it.
+	Unverified bool `json:"unverified,omitempty"`
+}
+
+// UnverifiedWhy explains appJSON.Unverified.
+const UnverifiedWhy = "routes reach it, but nothing is attached: NgiTool cannot tell whether a plain docker compose up keeps it on the proxy network"
+
+// ctrOwners maps container names to their compose project and service.
+func ctrOwners(ctrs []compose.Ctr) map[string]model.CtrOwner {
+	m := map[string]model.CtrOwner{}
+	for _, c := range ctrs {
+		if c.Project != "" {
+			m[c.Name] = model.CtrOwner{Project: c.Project, Service: c.Service}
+		}
+	}
+	return m
 }
 
 func appView(st *model.State, a compose.App, ctrs []compose.Ctr) appJSON {
-	j := appJSON{App: a, Drift: compose.Check(a, ctrs), Routes: st.RoutesToApp(a, "")}
+	j := appJSON{App: a, Drift: compose.Check(a, ctrs), Routes: st.RoutesToAppVia(a, "", ctrOwners(ctrs))}
+	j.Unverified = j.Drift.Status == compose.NetNone && len(j.Routes) > 0
 	seen := map[string]bool{}
 	for _, c := range ctrs {
 		if c.Project == a.Project && !seen[c.Service] {
@@ -235,6 +244,15 @@ func appView(st *model.State, a compose.App, ctrs []compose.Ctr) appJSON {
 	return j
 }
 
+// viewChip is netChipOf, with "routed, unverified" for an app that serves
+// routes but has nothing attached.
+func viewChip(v appJSON) string {
+	if v.Unverified {
+		return ui.Warn("! routed, unverified")
+	}
+	return netChipOf(v.Drift)
+}
+
 // netChipOf is the network status as one coloured word.
 func netChipOf(d compose.Drift) string {
 	switch d.Status {
@@ -242,6 +260,8 @@ func netChipOf(d compose.Drift) string {
 		return ui.OK(ui.SymOK + " ok")
 	case compose.NetDetached:
 		return ui.Err(ui.SymErr + " detached")
+	case compose.NetLines:
+		return ui.Warn("! lines missing")
 	case compose.NetMissing:
 		return ui.Err(ui.SymErr + " missing")
 	case compose.NetStopped:
@@ -260,13 +280,16 @@ func appStateText(up, total int) string {
 	return ui.OK(ui.SymDot) + " " + strconv.Itoa(up) + "/" + strconv.Itoa(total)
 }
 
-// warnDetached prints DOCK-07 for every detached app (app ls, route ls,
-// doctor's fix line).
+// warnDetached prints every detached app and every app whose network
+// lines are gone (DOCK-07) (app ls, route ls, doctor's fix line).
 func warnDetached(views []appJSON) {
 	for _, v := range views {
 		switch v.Drift.Status {
 		case compose.NetDetached:
-			ui.Plain(ui.Err(ui.SymErr) + " " + v.Name + " " + ui.Err("detached") + ": " + compose.DetachedWhy + " " + ui.Muted("(DOCK-07)"))
+			ui.Plain(ui.Err(ui.SymErr) + " " + v.Name + " " + ui.Err("detached") + " (" + strings.Join(v.Drift.Services, ", ") + "): " + compose.DetachedWhy)
+			ui.Hint(ui.SymArrow + " fix: ngitool app fix " + v.Name)
+		case compose.NetLines:
+			ui.Warning(v.Name + " (" + strings.Join(v.Drift.Lines, ", ") + "): " + compose.LinesWhy + " " + ui.Muted("(DOCK-07)"))
 			ui.Hint(ui.SymArrow + " fix: ngitool app fix " + v.Name)
 		case compose.NetMissing:
 			ui.Warning(v.Name + ": " + v.Drift.Why)
@@ -277,9 +300,12 @@ func warnDetached(views []appJSON) {
 func appLsCmd(e *env) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
-		Use:         "ls",
-		Short:       "linked apps: state, services, network, routes, owner, path",
-		Long:        "One line per linked app. NETWORK is ok, detached (started without NgiTool's override: its routes\nreturn 502, DOCK-07), not attached, stopped, or missing (its files are gone, DOCK-10).",
+		Use:   "ls",
+		Short: "linked apps: state, services, network, routes, owner, path",
+		Long: "One line per linked app. NETWORK is ok, detached (an attached service is off its nginx network:\n" +
+			"its routes return 502), lines missing (NgiTool's network lines are gone from the compose file, so\n" +
+			"the next docker compose up drops it, DOCK-07), not attached, stopped, or missing (its files are\n" +
+			"gone, DOCK-10).",
 		Annotations: map[string]string{annSynopsis: "ls [--json]"},
 		Args:        noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -305,11 +331,21 @@ func appLsCmd(e *env) *cobra.Command {
 			}
 			rows := [][]string{}
 			for _, v := range views {
-				rows = append(rows, []string{v.Name, appStateText(v.Drift.Up, v.Drift.Total), strconv.Itoa(len(v.Services)), netChipOf(v.Drift),
+				rows = append(rows, []string{v.Name, appStateText(v.Drift.Up, v.Drift.Total), strconv.Itoa(len(v.Services)), viewChip(v),
 					strconv.Itoa(len(v.Routes)), dashPlain(v.Owner), ui.Muted(v.WorkingDir)})
 			}
 			ui.PrintTable(rows, ui.TableOpts{Header: []string{"APP", "STATE", "SERVICES", "NETWORK", "ROUTES", "OWNER", "PATH"}})
 			warnDetached(views)
+			var unverified []string
+			for _, v := range views {
+				if v.Unverified {
+					unverified = append(unverified, v.Name)
+				}
+			}
+			if len(unverified) > 0 {
+				ui.Warning(strings.Join(unverified, ", ") + ": " + UnverifiedWhy)
+				ui.Hint(ui.SymArrow + " make it permanent and checked: ngitool app attach " + unverified[0])
+			}
 			return nil
 		},
 	}
@@ -368,8 +404,19 @@ func printAppShow(st *model.State, v appJSON, cfg *compose.Config, ctrs []compos
 		}
 		pairs = append(pairs, [2]string{k, strconv.Itoa(i+1) + ". " + f})
 	}
-	if a.NeedsOverride() {
-		pairs = append(pairs, [2]string{"", strconv.Itoa(len(a.Files)+1) + ". " + a.Override + ui.Muted("  NgiTool's override, always last")})
+	if a.LegacyOverride != "" {
+		pairs = append(pairs, [2]string{"", strconv.Itoa(len(a.Files)+1) + ". " + a.LegacyOverride + ui.Muted("  old override — ngitool app inline "+a.Name)})
+	}
+	for _, svc := range sortedKeys(a.Attached) {
+		at := a.Attached[svc]
+		where := ui.Muted("  manual")
+		switch {
+		case at.File != "":
+			where = ui.Muted("  lines in " + at.File)
+		case !at.Manual:
+			where = ui.Muted("  through the override")
+		}
+		pairs = append(pairs, [2]string{"Attached", svc + " → " + at.Network + " as " + at.Alias + where})
 	}
 	if len(a.Profiles) > 0 {
 		pairs = append(pairs, [2]string{"Profiles", strings.Join(a.Profiles, ", ")})
@@ -377,7 +424,7 @@ func printAppShow(st *model.State, v appJSON, cfg *compose.Config, ctrs []compos
 	if len(a.EnvFiles) > 0 {
 		pairs = append(pairs, [2]string{"Env files", strings.Join(a.EnvFiles, ", ")})
 	}
-	pairs = append(pairs, [2]string{"State", appStateText(v.Drift.Up, v.Drift.Total)}, [2]string{"Network", netChipOf(v.Drift)},
+	pairs = append(pairs, [2]string{"State", appStateText(v.Drift.Up, v.Drift.Total)}, [2]string{"Network", viewChip(v)},
 		[2]string{"Owner", dashPlain(a.Owner)}, [2]string{"Linked", a.LinkedAt})
 	if l := a.Last; l != nil {
 		res := ui.OK("ok")
@@ -418,7 +465,7 @@ func printAppShow(st *model.State, v appJSON, cfg *compose.Config, ctrs []compos
 			if s.OneOff() {
 				name += ui.Muted(" (one-off)")
 			}
-			rows = append(rows, []string{name, src, dashPlain(strings.Join(ports, ",")), net, strconv.Itoa(len(st.RoutesToApp(a, s.Name)))})
+			rows = append(rows, []string{name, src, dashPlain(strings.Join(ports, ",")), net, strconv.Itoa(len(st.RoutesToAppVia(a, s.Name, ctrOwners(ctrs))))})
 		}
 		ui.Heading("Services", "")
 		if cfg.Unresolved {
@@ -451,10 +498,11 @@ func ufwActive() bool {
 
 // ---- attach ----------------------------------------------------------------
 
-// attachService puts service of app on network through NgiTool's override
-// (or prints the snippet to paste, how = manual), then offers to recreate
-// only that service (cli/src/flows.mjs attachService). now: 1 yes, 0 no,
-// -1 ask (--yes answers it). It reports whether the service was recreated.
+// attachService puts service of app on network: marked lines in the
+// project's compose file (how = edit, diff first, a backup kept), or the
+// snippet to paste (how = manual), then offers to recreate only that
+// service (cli/src/flows.mjs attachService). now: 1 yes, 0 no, -1 ask
+// (--yes answers it). It reports whether the service was recreated.
 func (e *env) attachService(ctx context.Context, appName, service, network, how string, now int, verbose bool) (compose.Attach, bool, error) {
 	var at compose.Attach
 	st, err := model.Load(e.paths)
@@ -464,6 +512,13 @@ func (e *env) attachService(ctx context.Context, appName, service, network, how 
 	a := st.App(appName)
 	if a == nil {
 		return at, false, errors.New("no app " + appName)
+	}
+	switch how {
+	case "", "edit", "manual":
+	case "override":
+		return at, false, &UsageError{Msg: "--how override: NgiTool no longer writes override files — the lines go into the project's compose file (--how edit)"}
+	default:
+		return at, false, &UsageError{Msg: "--how is edit or manual"}
 	}
 	b, err := e.composeBin(ctx)
 	if err != nil {
@@ -485,13 +540,25 @@ func (e *env) attachService(ctx context.Context, appName, service, network, how 
 		return at, false, problemErr(model.Problem{Code: "DOCK-06", Msg: service + " cannot join " + network + ": " + strings.TrimSuffix(why, " (DOCK-06)"), Fix: fix})
 	}
 	at = compose.Attach{Network: network, Alias: compose.Alias(a.Name, service), Keys: s.NetworkKeys}
+	if old, ok := a.Attached[service]; ok && old.Network == network && !old.Manual {
+		at.File, at.Key = old.File, old.Key // re-attach: the same file and key
+	}
+	var c composeEdit
+	if how != "manual" {
+		if c, err = e.netEdit(*a, service, at); err != nil && c.path == "" {
+			return at, false, err
+		}
+		if err != nil {
+			return at, false, refused(err, c.path, compose.ManualSnippet(service, at))
+		}
+	}
 	if how == "" {
-		how = "override"
-		if ui.CanPrompt() {
+		how = "edit"
+		if ui.CanPrompt() && !e.yes {
 			if how, err = ui.Select(ui.SelectOpts{
 				Title: service + " is not on the " + network + " network. How should it join?",
 				Options: []ui.Option{
-					{Value: "override", Label: "NgiTool's override", Hint: "recommended — " + compose.OverridePath(e.paths.Overrides, a.Name) + "; the project's files stay untouched"},
+					{Value: "edit", Label: "Add the lines to " + filepath.Base(c.path), Hint: "recommended — marked \"# ngitool\", diff first, a backup kept; plain docker compose up keeps it on " + network},
 					{Value: "manual", Label: "I'll edit the compose file", Hint: "shows the lines to paste into the project"},
 				},
 			}); err != nil {
@@ -500,6 +567,28 @@ func (e *env) attachService(ctx context.Context, appName, service, network, how 
 		}
 	}
 	at.Manual = how == "manual"
+	if at.Manual {
+		if _, err := e.updateApp(ctx, a.Name, func(x *compose.App) error {
+			if x.Attached == nil {
+				x.Attached = map[string]compose.Attach{}
+			}
+			x.Attached[service] = at
+			return nil
+		}); err != nil {
+			return at, false, err
+		}
+		file, _ := compose.ServiceFile(a.OwnFiles(e.paths.Overrides), service)
+		ui.Heading("Add this to "+firstNonEmpty(file, a.Files[0]), "then recreate "+service)
+		for _, l := range strings.Split(compose.ManualSnippet(service, at), "\n") {
+			ui.Plain("    " + ui.Accent(l))
+		}
+		ui.Hint("then: ngitool app recreate " + a.Name + " " + service + " — until then its routes answer 502")
+		return at, false, nil
+	}
+	if err := e.writeCompose(ctx, b, *a, c, false, false); err != nil {
+		return at, false, err
+	}
+	at.File, at.Key = c.path, c.ed.Key
 	updated, err := e.updateApp(ctx, a.Name, func(x *compose.App) error {
 		if x.Attached == nil {
 			x.Attached = map[string]compose.Attach{}
@@ -510,24 +599,19 @@ func (e *env) attachService(ctx context.Context, appName, service, network, how 
 	if err != nil {
 		return at, false, err
 	}
-	if at.Manual {
-		ui.Heading("Add this to "+a.Files[len(a.Files)-1], "then recreate "+service)
-		for _, l := range strings.Split(compose.ManualSnippet(service, at), "\n") {
-			ui.Plain("    " + ui.Accent(l))
-		}
-		ui.Hint("then: ngitool app recreate " + a.Name + " " + service + " — until then its routes answer 502")
-		return at, false, nil
+	if !c.ed.Changed {
+		ui.Done(c.path + " puts " + service + " on " + network + " as " + at.Alias + " already")
 	}
-	ui.Done("Wrote " + updated.Override + ui.Muted("  ("+service+" joins "+network+" as "+at.Alias+")"))
+	ui.Hint("a plain `" + plainUp(*updated, e.paths.Overrides) + "` in " + a.WorkingDir + " keeps " + service + " on " + network + " — commit the change to " + filepath.Base(c.path) + " in the project")
 	steps := compose.Steps(compose.Up, compose.Opts{NoDeps: true}, []string{service})
 	if now == 0 {
 		ui.Hint("start it later with: ngitool app up " + a.Name + " " + service + " — until then its routes answer 502")
 		return at, false, nil
 	}
-	ui.Explain("Recreates "+service+" with the override so it joins "+network+"; nothing else is touched (--no-deps).",
+	ui.Explain("Recreates "+service+" from the edited compose file so it joins "+network+"; nothing else is touched (--no-deps).",
 		service+": a few seconds of downtime",
-		"ngitool app unlink "+a.Name+" (or remove the route), then ngitool app recreate "+a.Name+" "+service)
-	printWillRun(b, updated.Compose(), steps)
+		"ngitool app detach "+a.Name+" "+service+" (or ngitool app unlink "+a.Name+")")
+	e.printWillRun(b, updated.Compose(), steps)
 	run := now == 1 || e.yes
 	if !run && ui.CanPrompt() {
 		if run, err = ui.Confirm("Recreate "+service+" now?", "", true); err != nil {
@@ -557,11 +641,13 @@ func appAttachCmd(e *env) *cobra.Command {
 	var later, verbose bool
 	c := &cobra.Command{
 		Use:   "attach <app> <service>",
-		Short: "put a service on an nginx network through NgiTool's override",
-		Long: "Writes /var/lib/ngitool/overrides/<app>.yaml: the service keeps its own networks and joins the\n" +
-			"instance's network with the alias <app>-<service>, which routes use (never an IP, DOCK-16).\n" +
-			"Then recreates only that service (up -d --no-deps). route add does this on its own when a\n" +
-			"target is not on the instance's network.",
+		Short: "put a service on an nginx network: marked lines in the project's compose file",
+		Long: "Adds to the compose file that defines the service's image or build exactly the lines that put it\n" +
+			"on the instance's network with the alias <app>-<service> (which routes use, never an IP, DOCK-16)\n" +
+			"and the external network entry, each marked \"# ngitool\". The diff is shown first, a backup kept\n" +
+			"and docker compose config run before and after. Then only that service is recreated (up -d\n" +
+			"--no-deps). A plain docker compose up keeps it on the network from then on — commit the change\n" +
+			"in the project. route add does this on its own when a target is not on the instance's network.",
 		Annotations: map[string]string{annSynopsis: "attach <app> <service> [--instance ID | --network NAME]"},
 		Args:        maxArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -610,7 +696,7 @@ func appAttachCmd(e *env) *cobra.Command {
 	}
 	c.Flags().StringVar(&instance, "instance", "", "the nginx whose network to join (default: the front door)")
 	c.Flags().StringVar(&network, "network", "", "join this network instead of an instance's")
-	c.Flags().StringVar(&how, "how", "", "override (default) or manual (print the snippet to paste)")
+	c.Flags().StringVar(&how, "how", "", "edit (default: NgiTool adds the marked lines) or manual (print the snippet to paste)")
 	c.Flags().BoolVar(&later, "later", false, "do not recreate the service now")
 	c.Flags().BoolVar(&verbose, "verbose", false, "raw compose output")
 	return c
@@ -642,8 +728,9 @@ func appUnlinkCmd(e *env) *cobra.Command {
 		Use:   "unlink [app]",
 		Short: "forget an app, with the routes and pool members that point at it",
 		Long: "Shows the cascade first (cli/src/remove.mjs): routes whose pools hold only this app's services go\n" +
-			"with their pools; in shared pools only the app's members go. Then the app and its override are\n" +
-			"removed from NgiTool. The project itself is untouched unless --down (asked separately).",
+			"with their pools; in shared pools only the app's members go. Then the lines NgiTool added to the\n" +
+			"project's compose files are removed (diff shown, a backup kept) and the app is forgotten. The\n" +
+			"containers keep running unless --down (asked separately).",
 		Annotations: map[string]string{annSynopsis: "unlink <app> [--down] [--keep-running]"},
 		Args:        maxArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -686,8 +773,17 @@ func appUnlinkCmd(e *env) *cobra.Command {
 			}
 			sort.Strings(insts)
 			pairs := [][2]string{{"App", app.Name + ui.Muted("  "+app.WorkingDir)}}
-			if app.NeedsOverride() {
-				pairs = append(pairs, [2]string{"Override", app.Override + ui.Muted("  deleted")})
+			strip, err := e.stripEdits(app)
+			if err != nil {
+				return err
+			}
+			for _, c := range strip {
+				pairs = append(pairs, [2]string{"Compose file", c.path + ui.Muted("  NgiTool's lines removed")})
+			}
+			for _, ov := range app.Overrides(e.paths.Overrides) {
+				if filepath.Clean(filepath.Dir(ov)) == filepath.Clean(e.paths.Overrides) {
+					pairs = append(pairs, [2]string{"Override", ov + ui.Muted("  deleted")})
+				}
 			}
 			for _, id := range insts {
 				for _, r := range byInst[id].routes {
@@ -701,7 +797,7 @@ func appUnlinkCmd(e *env) *cobra.Command {
 				pairs = append(pairs, [2]string{"Members", strings.Join(ms, ", ") + ui.Muted("  out of pool "+p)})
 			}
 			ui.Plan("Unlink "+app.Name, pairs)
-			ui.Explain("NgiTool forgets "+app.Name+" and stops routing to it; the project's files and containers stay as they are",
+			ui.Explain("NgiTool forgets "+app.Name+" and stops routing to it; only its own marked lines leave the project's compose files, the containers keep running",
 				fmt.Sprintf("%d routes, %d pools, %d shared pools", countRoutes(byInst), countPools(byInst), len(members)),
 				"ngitool app link "+app.WorkingDir+", then add the routes again (or ngitool rollback <instance>)")
 			if ok, err := ui.Sure(e.yes, "Unlink "+app.Name+"?", ""); err != nil || !ok {
@@ -738,21 +834,28 @@ func appUnlinkCmd(e *env) *cobra.Command {
 					}
 				}
 			}
+			if len(strip) > 0 {
+				b, err := e.composeBin(ctx)
+				if err != nil {
+					return err
+				}
+				for _, c := range strip {
+					if err := e.writeCompose(ctx, b, app, c, true, false); err != nil {
+						return err
+					}
+				}
+			}
 			if err := e.withLock(ctx, true, func() error {
 				st, err := model.Load(e.paths)
 				if err != nil {
 					return err
 				}
 				st.RemoveApp(app.Name)
-				if app.Override != "" {
-					if err := os.Remove(app.Override); err != nil && !os.IsNotExist(err) {
-						return err
-					}
-				}
 				return model.Save(e.paths, st)
 			}); err != nil {
 				return err
 			}
+			e.removeOldOverride(app)
 			ui.Done("Unlinked " + app.Name)
 			run := down
 			if !down && !keep && ui.CanPrompt() && !e.yes {
@@ -769,7 +872,7 @@ func appUnlinkCmd(e *env) *cobra.Command {
 			}
 			p := app.Compose()
 			steps := compose.Steps(compose.Down, compose.Opts{}, nil)
-			printWillRun(b, p, steps)
+			e.printWillRun(b, p, steps)
 			return e.runSteps(ctx, b, app, compose.Down, steps, nil, false)
 		},
 	}
@@ -801,10 +904,12 @@ func appFixCmd(e *env) *cobra.Command {
 	var verbose bool
 	c := &cobra.Command{
 		Use:   "fix [app]",
-		Short: "recreate a detached app's services with its override (DOCK-07)",
-		Long: "An app is detached when its containers run without NgiTool's override — someone ran a plain\n" +
-			"`docker compose up` in the project — so they left the nginx network and their routes answer 502.\n" +
-			"fix recreates exactly those services with every -f and the override (up -d --no-deps --force-recreate).",
+		Short: "re-add NgiTool's network lines and recreate what left the network (DOCK-07)",
+		Long: "Two things break an attached service's routes: the lines NgiTool added to the compose file are gone\n" +
+			"(someone removed them, or a git checkout reverted them: the next docker compose up drops the\n" +
+			"service, DOCK-07), or the container is off its network now. fix writes the missing lines back\n" +
+			"(diff first, a backup kept) and recreates exactly the services that are off their network\n" +
+			"(up -d --force-recreate --no-deps).",
 		Annotations: map[string]string{annSynopsis: "fix [app]"},
 		Args:        maxArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -817,10 +922,11 @@ func appFixCmd(e *env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			broken := func(d compose.Drift) bool { return d.Status == compose.NetDetached || d.Status == compose.NetLines }
 			if len(args) == 0 {
 				var bad []string
 				for _, a := range st.Apps {
-					if compose.Check(a, ctrs).Status == compose.NetDetached {
+					if broken(compose.Check(a, ctrs)) {
 						bad = append(bad, a.Name)
 					}
 				}
@@ -836,7 +942,7 @@ func appFixCmd(e *env) *cobra.Command {
 					}
 					var opts []ui.Option
 					for _, n := range bad {
-						opts = append(opts, ui.Option{Value: n, Label: n, Hint: compose.DetachedWhy})
+						opts = append(opts, ui.Option{Value: n, Label: n, Hint: compose.Check(*st.App(n), ctrs).Why})
 					}
 					n, err := ui.Select(ui.SelectOpts{Title: "Fix which app?", Options: opts})
 					if err != nil {
@@ -850,11 +956,34 @@ func appFixCmd(e *env) *cobra.Command {
 				return err
 			}
 			d := compose.Check(*a, ctrs)
-			if d.Status != compose.NetDetached {
+			if !broken(d) {
 				ui.Done(a.Name + " is not detached " + ui.Muted("("+d.Status+")"))
 				return nil
 			}
 			b, err := e.composeBin(ctx)
+			if err != nil {
+				return err
+			}
+			// 1. The lines that are gone go back, in the same file.
+			for _, svc := range d.Lines {
+				c, err := e.netEdit(*a, svc, a.Attached[svc])
+				if err != nil {
+					if c.path != "" {
+						return refused(err, c.path, compose.ManualSnippet(svc, a.Attached[svc]))
+					}
+					return err
+				}
+				c.what = "NgiTool's lines for " + svc + " go back (DOCK-07)"
+				if err := e.writeCompose(ctx, b, *a, c, false, false); err != nil {
+					return err
+				}
+			}
+			if len(d.Services) == 0 {
+				ui.Done(a.Name + ": the lines are back; nothing to recreate — " + strings.Join(d.Lines, ", ") + either(len(d.Lines), " is", " are") + " on the network already")
+				return nil
+			}
+			// 2. What is off its network is recreated.
+			a, err = e.loadApp(a.Name)
 			if err != nil {
 				return err
 			}
@@ -863,10 +992,10 @@ func appFixCmd(e *env) *cobra.Command {
 				nets = appendOnce(nets, a.Attached[s].Network)
 			}
 			steps := compose.Steps(compose.Recreate, compose.Opts{NoDeps: true}, d.Services)
-			ui.Explain("Recreates "+strings.Join(d.Services, ", ")+" with every -f and NgiTool's override, so "+either(len(d.Services), "it rejoins ", "they rejoin ")+strings.Join(nets, ", "),
+			ui.Explain("Recreates "+strings.Join(d.Services, ", ")+" from the app's compose files, which put "+either(len(d.Services), "it", "them")+" on "+strings.Join(nets, ", ")+" with "+either(len(d.Services), "its alias", "their aliases"),
 				strings.Join(d.Services, ", ")+": a few seconds of downtime; their routes answer again afterwards",
-				"nothing to undo: this is how NgiTool always starts them")
-			printWillRun(b, a.Compose(), steps)
+				"nothing to undo: a plain docker compose up does the same now")
+			e.printWillRun(b, a.Compose(), steps)
 			if ok, err := ui.Sure(e.yes, "Fix "+a.Name+" now?", ""); err != nil || !ok {
 				if err == nil {
 					err = errCancelled
@@ -878,6 +1007,18 @@ func appFixCmd(e *env) *cobra.Command {
 	}
 	c.Flags().BoolVar(&verbose, "verbose", false, "raw compose output")
 	return c
+}
+
+// removeOldOverride deletes an app's prompt 4 override file (NgiTool's
+// own, in its overrides directory) once the app is gone.
+func (e *env) removeOldOverride(a compose.App) {
+	for _, ov := range a.Overrides(e.paths.Overrides) {
+		if filepath.Clean(filepath.Dir(ov)) == filepath.Clean(e.paths.Overrides) {
+			if err := os.Remove(ov); err != nil && !os.IsNotExist(err) {
+				ui.Warning("could not delete " + ov + ": " + err.Error())
+			}
+		}
+	}
 }
 
 // ---- the app menu ----------------------------------------------------------
@@ -903,7 +1044,8 @@ func appMenuCmd(e *env) *cobra.Command {
 			}
 			opts = append(opts,
 				ui.Option{Value: "show", Label: "Details", Hint: "files, services, routes"},
-				ui.Option{Value: "fix", Label: "Fix detached", Hint: "recreate with the override (DOCK-07)"},
+				ui.Option{Value: "fix", Label: "Fix detached", Hint: "re-add the network lines, recreate what left the network (DOCK-07)"},
+				ui.Option{Value: "detach", Label: "Detach a service", Hint: "remove NgiTool's network lines from the compose file"},
 				ui.Option{Value: "unlink", Label: "Unlink", Hint: "forget it, with its routes — the project is untouched"})
 			for {
 				choice, err := ui.Select(ui.SelectOpts{Title: a.Name, Note: a.WorkingDir + " · esc goes back", Options: opts})

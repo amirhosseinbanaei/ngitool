@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/amirhosseinbanaei/NgiTool/internal/compose"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
 	"github.com/amirhosseinbanaei/NgiTool/internal/nginxconf"
 )
@@ -98,19 +99,29 @@ func CheckPool(st *State, rep *discover.Report, p *Pool) Problems {
 		add("LB-13", "", err.Error(), "")
 	}
 	n := 0
+	var twin string
 	for _, q := range st.Pools {
-		if q.Name == p.Name {
+		switch {
+		case q.Name == p.Name:
 			n++
+		case q.Upstream() == p.Upstream():
+			twin = q.Name
 		}
 	}
 	if n > 1 {
 		add("LB-13", "", "a pool named "+p.Name+" already exists", "pick another name, or edit it: ngitool pool show "+p.Name)
+	}
+	if twin != "" {
+		add("LB-13", "", "pools "+twin+" and "+p.Name+" would both be upstream "+p.Upstream()+" (- and _ are the same there) and nginx -t refuses a duplicate upstream",
+			"pick another name")
 	}
 	switch p.Method {
 	case RoundRobin, LeastConn, IPHash, Random, RandomTwo:
 	case Hash:
 		if p.HashKey == "" {
 			add("LB-01", "", "the hash method needs a key, e.g. $request_uri or $cookie_session", "pass --hash-key KEY")
+		} else if err := ValidHashKey(p.HashKey); err != nil {
+			add("RP-26", "", err.Error(), "")
 		}
 	default:
 		if why, ok := PlusOnly[p.Method]; ok {
@@ -132,6 +143,9 @@ func CheckPool(st *State, rep *discover.Report, p *Pool) Problems {
 			add("LB-01", "", m.Label()+" is in pool "+p.Name+" twice", "remove one: ngitool pool member rm "+p.Name+" "+m.Label())
 		}
 		seen[m.Label()] = true
+		if err := memberRefProblem(m); err != nil {
+			add("RP-26", "", err.Error(), "")
+		}
 		if m.Kind == KindStatic && len(p.Members) > 1 {
 			add("EDGE-04", "", "a static route serves one folder: "+m.Label()+" cannot share pool "+p.Name+" with other members",
 				"give the folder its own route, or proxy to an app that serves it")
@@ -157,6 +171,9 @@ func CheckPool(st *State, rep *discover.Report, p *Pool) Problems {
 	}
 	if p.Keepalive < 0 || p.Keepalive > 1024 {
 		add("LB-06", "", "keepalive is the number of idle connections per worker, 0 to 1024", "")
+	}
+	if err := ConfWord("error page", p.ErrorPage); err != nil {
+		add("RP-26", "", err.Error(), "")
 	}
 	switch {
 	case p.ErrorPage == "", strings.HasPrefix(p.ErrorPage, "http://"), strings.HasPrefix(p.ErrorPage, "https://"):
@@ -444,11 +461,14 @@ func ResolveMember(rep *discover.Report, in *discover.Instance, m *Member) {
 			m.Host = m.Ref
 		}
 	case KindService:
-		if m.App != "" && m.Host != "" {
+		proj, svc, _ := strings.Cut(m.Ref, "/")
+		if m.App != "" && m.Host != "" && m.Host == compose.Alias(m.App, svc) {
 			return // the alias the app's override gives it (DOCK-16)
 		}
+		// Any other stored Host — a bare service name such as "web" taken
+		// before the app was attached — is resolved again: by now it may be
+		// shared with other projects' containers (RP-25).
 		cs := memberContainers(rep, *m)
-		proj, svc, _ := strings.Cut(m.Ref, "/")
 		for _, name := range []string{svc, proj + "-" + svc} {
 			for _, n := range in.Networks {
 				if servedBy(cs, n, name) && len(strangers(rep, n, name, proj, svc)) == 0 {
@@ -557,6 +577,18 @@ func CheckRoute(st *State, rep *discover.Report, r *Route) Problems {
 	for _, err := range []error{ValidSize(o.BodySize), ValidTime(o.ConnectTimeout), ValidTime(o.ReadTimeout), ValidTime(o.SendTimeout)} {
 		if err != nil {
 			add("RP-10", "", err.Error(), "")
+		}
+	}
+	if HostKind(r.Host) == "regex" {
+		if err := ConfWord("regex server name", r.Host); err != nil {
+			add("RP-26", "", err.Error(), "")
+		}
+	}
+	if u := o.UpstreamTLS; u != nil {
+		for _, kv := range [][2]string{{"upstream SNI name", u.ServerName}, {"upstream CA file", u.CA}} {
+			if err := ConfWord(kv[0], kv[1]); err != nil {
+				add("RP-26", "", err.Error(), "")
+			}
 		}
 	}
 	if o.UpstreamTLS != nil && p != nil && p.Scheme != "https" && p.Scheme != "grpcs" {

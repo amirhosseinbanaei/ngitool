@@ -146,17 +146,69 @@ func purgeLabel(e *env, d string) string {
 	return "caches"
 }
 
-// safeToPurge guards RemoveAll: an absolute, non-root path that is either
-// one of the fixed ngitool directories or sits under NGITOOL_ROOT.
+// safeToPurge guards RemoveAll. Without NGITOOL_ROOT only the three fixed
+// directories qualify. With it, only exactly <root>/etc, <root>/lib and
+// <root>/cache — and the root itself must not be /, a top-level directory
+// (/var, /usr, /home …) or a well-known system directory, so a mistaken
+// NGITOOL_ROOT=/var can never turn into rm -rf /var/lib. A directory that
+// exists must also look like NgiTool's (looksLikeNgitool).
 func safeToPurge(d string) bool {
 	if !filepath.IsAbs(d) || strings.Count(filepath.Clean(d), "/") < 2 {
 		return false
 	}
+	d = filepath.Clean(d)
 	if root := os.Getenv(paths.EnvRoot); root != "" {
-		abs, _ := filepath.Abs(root)
-		return strings.HasPrefix(d, abs+"/")
+		abs, err := filepath.Abs(root)
+		if err != nil || !safeRoot(abs) {
+			return false
+		}
+		switch d {
+		case filepath.Join(abs, "etc"), filepath.Join(abs, "lib"), filepath.Join(abs, "cache"):
+			return looksLikeNgitool(d)
+		}
+		return false
 	}
-	return filepath.Base(d) == "ngitool"
+	switch d {
+	case "/etc/ngitool", "/var/lib/ngitool", "/var/cache/ngitool":
+		return looksLikeNgitool(d)
+	}
+	return false
+}
+
+// systemDirs are never an NGITOOL_ROOT.
+var systemDirs = map[string]bool{
+	"/usr/local": true, "/usr/share": true, "/usr/lib": true, "/var/lib": true, "/var/cache": true,
+	"/var/log": true, "/var/www": true, "/etc/nginx": true, "/etc/ssl": true, "/root": true,
+}
+
+func safeRoot(root string) bool {
+	root = filepath.Clean(root)
+	if root == "/" || strings.Count(root, "/") < 2 || systemDirs[root] {
+		return false
+	}
+	return true
+}
+
+// ngitoolEntries are the names NgiTool itself creates in its directories.
+var ngitoolEntries = []string{"config.json", "state.json", ".lock", "backups", "overrides", "externalized",
+	"update-check.json", "scan.json", "health.json"}
+
+// looksLikeNgitool is true for a missing or empty directory, or one holding
+// at least one entry NgiTool creates — not for an unrelated directory.
+func looksLikeNgitool(d string) bool {
+	ents, err := os.ReadDir(d)
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	if len(ents) == 0 {
+		return true
+	}
+	for _, n := range ngitoolEntries {
+		if _, err := os.Lstat(filepath.Join(d, n)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func exists(p string) bool {

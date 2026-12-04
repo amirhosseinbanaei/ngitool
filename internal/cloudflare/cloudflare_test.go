@@ -146,6 +146,21 @@ func TestUpsertAndDeleteRecords(t *testing.T) {
 	if res, _ := c.UpsertA(ctx, "zone1", "api.example.com", "203.0.113.10", false); res != Updated || f.records[0].Proxied {
 		t.Errorf("dns-only: %s %+v", res, f.records[0])
 	}
+	// A stale second A record goes, whichever of the two already holds ip.
+	f.records = append(f.records, Record{ID: "old", Type: "A", Name: "api.example.com", Content: "198.51.100.7"})
+	if res, err := c.UpsertA(ctx, "zone1", "api.example.com", "203.0.113.10", false); err != nil || res != Updated {
+		t.Errorf("stale A: %s %v", res, err)
+	}
+	if as := countA(f, "api.example.com"); len(as) != 1 || as[0] != "203.0.113.10" {
+		t.Errorf("one A record left, on ip: %v", as)
+	}
+	f.records = append([]Record{{ID: "old2", Type: "A", Name: "api.example.com", Content: "198.51.100.8"}}, f.records...)
+	if res, err := c.UpsertA(ctx, "zone1", "api.example.com", "203.0.113.10", false); err != nil || res != Updated {
+		t.Errorf("stale A first: %s %v", res, err)
+	}
+	if as := countA(f, "api.example.com"); len(as) != 1 || as[0] != "203.0.113.10" {
+		t.Errorf("the record already on ip is kept, the other deleted: %v", as)
+	}
 	f.records = append(f.records, Record{ID: "c1", Type: "CNAME", Name: "www.example.com", Content: "example.com"})
 	if _, err := c.UpsertA(ctx, "zone1", "www.example.com", "203.0.113.10", true); err == nil || !strings.Contains(err.Error(), "is a CNAME to example.com") {
 		t.Errorf("CNAME refused: %v", err)
@@ -157,6 +172,16 @@ func TestUpsertAndDeleteRecords(t *testing.T) {
 	if n, _ := c.DeleteRecords(ctx, "zone1", "www.example.com"); n != 0 {
 		t.Errorf("CNAMEs are never deleted: %d", n)
 	}
+}
+
+func countA(f *fakeAPI, name string) []string {
+	var out []string
+	for _, r := range f.records {
+		if r.Type == "A" && r.Name == name {
+			out = append(out, r.Content)
+		}
+	}
+	return out
 }
 
 func TestOriginCertAndSync(t *testing.T) {
@@ -195,5 +220,28 @@ func TestOriginCertAndSync(t *testing.T) {
 	IPsV6URL = pub.URL + "/nothing"
 	if _, err := FetchSync(context.Background(), nil); err == nil {
 		t.Error("too few ranges must fail")
+	}
+}
+
+func TestSyncRefusesAnythingButARealRange(t *testing.T) {
+	for _, ok := range []string{"173.245.48.0/20", "2400:cb00::/32"} {
+		if _, err := checkRange(ok); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"0.0.0.0/0", "::/0", "1.2.3.4", "1.2.3.0/24;include", "a/b", "10.0.0.0/33"} {
+		if _, err := checkRange(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	pub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("198.51.100.0/24\n", 8)+"0.0.0.0/0\n")
+	}))
+	defer pub.Close()
+	old := [2]string{IPsV4URL, IPsV6URL}
+	defer func() { IPsV4URL, IPsV6URL = old[0], old[1] }()
+	IPsV4URL, IPsV6URL = pub.URL+"/v4", pub.URL+"/v6"
+	if _, err := FetchSync(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "every address") {
+		t.Errorf("a /0 in the answer must fail the sync: %v", err)
 	}
 }

@@ -1,6 +1,8 @@
 package apply
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +19,8 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/state"
 )
 
-// DefaultRetain is how many snapshots each instance keeps (open decision,
-// recorded in AGENTS.md; config.json "snapshots" changes it).
+// DefaultRetain is how many snapshots each instance keeps (config.json
+// "snapshots" changes it).
 const DefaultRetain = 20
 
 // SnapFile is one file in a snapshot: its host path and whether it existed.
@@ -27,6 +29,9 @@ type SnapFile struct {
 	Existed bool   `json:"existed"`
 	Blob    string `json:"blob,omitempty"` // name inside files/
 	Raw     bool   `json:"raw,omitempty"`  // a hand-written file (the adopt include)
+	// Mode is the file's permission bits when the snapshot was taken (0 in
+	// snapshots of older versions: restored as 0644).
+	Mode os.FileMode `json:"mode,omitempty"`
 }
 
 // Manifest describes a snapshot (APPLY-06).
@@ -40,8 +45,23 @@ type Manifest struct {
 	Dir      string     `json:"-"`
 }
 
-// SafeName turns an instance id into a directory name.
+// SafeName turns an instance id into a directory name. Characters a
+// directory name cannot hold become _, and then a short hash of the id is
+// appended, because the mapping alone is not one-to-one:
+// compose:a/b_c and compose:a_b/c would share a backups directory, and
+// rotation would trim the other instance's snapshots.
 func SafeName(id string) string {
+	s := legacySafeName(id)
+	if s == id {
+		return s
+	}
+	sum := sha256.Sum256([]byte(id))
+	return s + "-" + hex.EncodeToString(sum[:4])
+}
+
+// legacySafeName is the directory name versions up to v1.0.0-test.2 used;
+// snapshots there are still listed (filtered by their manifest's instance).
+func legacySafeName(id string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
@@ -75,6 +95,9 @@ func takeSnapshot(backups, instance string, now time.Time, summary, changes stri
 			return err
 		default:
 			f.Existed = true
+			if fi, err := os.Stat(p); err == nil {
+				f.Mode = fi.Mode().Perm()
+			}
 			f.Blob = strconv.Itoa(len(m.Files))
 			if err := state.WriteFile(filepath.Join(dir, "files", f.Blob), b, state.FileMode); err != nil {
 				return &WriteError{Path: dir, Err: err}
@@ -142,7 +165,13 @@ func (m *Manifest) restore(inPlace func(string) bool) error {
 		if inPlace(f.Path) {
 			err = writeInPlace(f.Path, c)
 		} else {
-			err = state.WriteFile(f.Path, []byte(c), confMode)
+			// Like any apply: directories 0755 and files 0644 (or the mode
+			// the file had), so nginx in an unprivileged image can still
+			// read what comes back. state.WriteFile would make 0700 dirs.
+			err = writeAtomic(f.Path, c)
+			if err == nil && f.Mode != 0 && f.Mode != confMode {
+				err = os.Chmod(f.Path, f.Mode)
+			}
 		}
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -156,32 +185,38 @@ func (m *Manifest) restore(inPlace func(string) bool) error {
 
 // Snapshots lists an instance's snapshots, newest first.
 func Snapshots(backups, instance string) ([]*Manifest, error) {
-	base := filepath.Join(backups, SafeName(instance))
-	ents, err := os.ReadDir(base)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
+	bases := []string{filepath.Join(backups, SafeName(instance))}
+	if legacy := filepath.Join(backups, legacySafeName(instance)); legacy != bases[0] {
+		bases = append(bases, legacy)
 	}
 	var out []*Manifest
-	for _, e := range ents {
-		if !e.IsDir() {
+	for _, base := range bases {
+		ents, err := os.ReadDir(base)
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		dir := filepath.Join(base, e.Name())
-		b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 		if err != nil {
-			continue
+			return nil, err
 		}
-		var m Manifest
-		if json.Unmarshal(b, &m) != nil {
-			continue
+		for _, e := range ents {
+			if !e.IsDir() {
+				continue
+			}
+			dir := filepath.Join(base, e.Name())
+			b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+			if err != nil {
+				continue
+			}
+			var m Manifest
+			if json.Unmarshal(b, &m) != nil || (m.Instance != "" && m.Instance != instance) {
+				continue // another instance whose id maps to the same legacy name
+			}
+			m.Dir = dir
+			out = append(out, &m)
 		}
-		m.Dir = dir
-		out = append(out, &m)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Dir > out[j].Dir })
+	// Newest first, by the timestamp directory name (the bases differ).
+	sort.SliceStable(out, func(i, j int) bool { return filepath.Base(out[i].Dir) > filepath.Base(out[j].Dir) })
 	return out, nil
 }
 

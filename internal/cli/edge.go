@@ -87,6 +87,14 @@ func (e *env) stackOf(ctx context.Context, dir string) (*model.Edge, edge.Stack,
 		}
 		ed = st.EdgeAt(v)
 	}
+	if ed == nil {
+		return nil, edge.Stack{}, errors.New("no edge stack chosen")
+	}
+	// The stack's compose file runs as root and NgiTool writes below it:
+	// another user must not be able to steer either.
+	if err := edge.SafeDir(ed.Dir); err != nil {
+		return nil, edge.Stack{}, err
+	}
 	b, err := e.composeBin(ctx)
 	if err != nil {
 		return nil, edge.Stack{}, err
@@ -140,7 +148,7 @@ func edgeInitCmd(e *env) *cobra.Command {
 	fl.StringVar(&o.subnet, "subnet", "", "subnet for a new network (default "+edge.DefaultSubnet+" for \"edge\")")
 	fl.StringVar(&o.email, "email", "", "email Let's Encrypt sends expiry notices to")
 	fl.StringVar(&o.ip, "server-ip", "", "public IPv4 DNS records point at (default: detected)")
-	fl.StringVar(&o.tokenFile, "token-file", "", "file holding the Cloudflare API token ($CLOUDFLARE_API_TOKEN works too)")
+	fl.StringVar(&o.tokenFile, "token-file", "", "file holding the Cloudflare API token ($CLOUDFLARE_API_TOKEN works too); saved as a DNS account, or reuses the one holding it")
 	fl.BoolVar(&o.noToken, "no-token", false, "no Cloudflare token: DNS records, DNS-01 and Origin CA stay off")
 	fl.StringVar(&o.project, "project-name", "", "compose project name (default $COMPOSE_PROJECT_NAME, else \"edge\")")
 	fl.IntVar(&o.httpPort, "http-port", 0, "host port for HTTP (default 80)")
@@ -174,6 +182,9 @@ func (e *env) edgeInit(cmd *cobra.Command, o *initOpts, dir string) error {
 		}
 	}
 	dir, _ = filepath.Abs(dir)
+	if err := edge.SafeDir(dir); err != nil {
+		return err
+	}
 	st, err := model.Load(e.paths)
 	if err != nil {
 		return err
@@ -230,7 +241,7 @@ func (e *env) edgeInit(cmd *cobra.Command, o *initOpts, dir string) error {
 	net := edge.NetworkInfo(ctx, edgeRunner, network)
 
 	// Cloudflare token: masked, verified, skippable. Never printed.
-	token, err := e.askToken(ctx, dir, o)
+	token, tokenAcct, err := e.askToken(ctx, dir, o)
 	if err != nil {
 		return err
 	}
@@ -316,6 +327,20 @@ func (e *env) edgeInit(cmd *cobra.Command, o *initOpts, dir string) error {
 			return err
 		}
 	}
+	e.certbotReady(dir)
+	if token != "" && token != "\x00keep" && tokenAcct == nil {
+		// A new token: the stack's cloudflare.ini becomes a named account,
+		// in place (EDGE-06).
+		cur, err := model.Load(e.paths)
+		if err != nil {
+			return err
+		}
+		a := model.DNSAccount{Name: freeAccountName(cur, "cloudflare"), Kind: "cloudflare", Label: "edge stack " + dir, Secret: edge.Layout{Dir: dir}.Token(), DefaultProxied: true}
+		if err := e.saveAccount(ctx, a, ""); err != nil {
+			return err
+		}
+		tokenAcct = &a
+	}
 	if !e.writeCFSyncDirect(ctx, dir) {
 		ui.Hint("kept the Cloudflare IP list shipped with NgiTool — refresh it later: ngitool edge cf-sync")
 	}
@@ -342,8 +367,10 @@ func (e *env) edgeInit(cmd *cobra.Command, o *initOpts, dir string) error {
 		pairs = append(pairs, [2]string{"Network", network})
 	}
 	switch {
+	case edge.ReadToken(dir) != "" && tokenAcct != nil:
+		pairs = append(pairs, [2]string{"Cloudflare", ui.OK("token verified") + ui.Muted(" · DNS account "+tokenAcct.Name)})
 	case edge.ReadToken(dir) != "":
-		pairs = append(pairs, [2]string{"Cloudflare", ui.OK("token verified")})
+		pairs = append(pairs, [2]string{"Cloudflare", ui.OK("token kept")})
 	default:
 		pairs = append(pairs, [2]string{"Cloudflare", ui.Warn("no token — DNS records, Let's Encrypt DNS-01 and Origin CA are off (HTTP-01 still works)")})
 	}
@@ -371,54 +398,106 @@ func isIPv4(s string) bool {
 	return ip != nil && ip.To4() != nil && strings.Count(s, ".") == 3
 }
 
-// askToken returns the token to write, "\x00keep" to keep the file as it
-// is, or "" for none. It is verified with Cloudflare before it is kept.
-func (e *env) askToken(ctx context.Context, dir string, o *initOpts) (string, error) {
+// askToken returns the token to write into the stack's cloudflare.ini,
+// "\x00keep" to keep the file as it is, or "" for none, and the saved
+// DNS account that already holds it (nil: the caller saves the stack's
+// ini as a new account once it is written). A new token is verified with
+// Cloudflare before it is kept; saved Cloudflare accounts are offered
+// instead of asking for a token again.
+func (e *env) askToken(ctx context.Context, dir string, o *initOpts) (string, *model.DNSAccount, error) {
 	if o.noToken {
-		return "", nil
+		return "", nil, nil
+	}
+	st, err := model.Load(e.paths)
+	if err != nil {
+		return "", nil, err
+	}
+	var cfs []*dnsAcct
+	for _, a := range e.accounts(ctx, st, false) {
+		if a.implicit == "" && a.Kind == "cloudflare" {
+			cfs = append(cfs, a)
+		}
+	}
+	owner := func(tok string) *model.DNSAccount {
+		for _, a := range cfs {
+			if t, err := a.token(); err == nil && t == tok {
+				x := a.DNSAccount
+				return &x
+			}
+		}
+		return nil
 	}
 	given := os.Getenv("CLOUDFLARE_API_TOKEN")
 	if o.tokenFile != "" {
-		b, err := os.ReadFile(o.tokenFile)
-		if err != nil {
-			return "", err
-		}
-		given = strings.TrimSpace(string(b))
-		if m := regexp.MustCompile(`dns_cloudflare_api_token\s*=\s*(\S+)`).FindStringSubmatch(given); m != nil {
-			given = m[1]
+		if given, err = readTokenFlag(o.tokenFile, "cloudflare"); err != nil {
+			return "", nil, err
 		}
 	}
 	if given != "" {
-		if err := ui.Task("Verifying the Cloudflare token", func(*ui.TaskCtl) error { return cloudflare.New(given).Verify(ctx) }); err != nil {
-			return "", err
+		if a := owner(given); a != nil {
+			ui.Done("the token is DNS account " + ui.Bold(a.Name) + "'s — reusing it")
+			return given, a, nil
 		}
-		return given, nil
+		if err := ui.Task("Verifying the Cloudflare token", func(*ui.TaskCtl) error { return cloudflare.New(given).Verify(ctx) }); err != nil {
+			return "", nil, err
+		}
+		return given, nil, nil
 	}
 	if edge.ReadToken(dir) != "" {
 		if !ui.CanPrompt() {
-			return "\x00keep", nil
+			return "\x00keep", nil, nil
 		}
 		keep, err := ui.Confirm("Keep the Cloudflare token already in secrets/cloudflare.ini?", "", true)
 		if err != nil || keep {
-			return "\x00keep", err
+			return "\x00keep", nil, err
 		}
 	}
-	for ui.CanPrompt() {
+	if !ui.CanPrompt() {
+		return "", nil, nil
+	}
+	if len(cfs) > 0 {
+		var opts []ui.Option
+		for _, a := range cfs {
+			opts = append(opts, ui.Option{Value: a.Name, Label: a.Name, Hint: firstNonEmpty(a.Label, "cloudflare") + " · " + strconv.Itoa(len(st.DomainsOf(a.Name))) + " domains"})
+		}
+		opts = append(opts, ui.Option{Value: "\x00new", Label: "Enter a new token…", Hint: "verified, then saved as a new DNS account"},
+			ui.Option{Value: "\x00none", Label: "No token", Hint: "DNS records, DNS-01 and Origin CA stay off for this stack"})
+		v, err := ui.Select(ui.SelectOpts{Title: "Cloudflare account for this stack", Note: "its token goes into secrets/cloudflare.ini for certbot", Options: opts})
+		if err != nil {
+			return "", nil, err
+		}
+		switch v {
+		case "\x00none":
+			return "", nil, nil
+		case "\x00new":
+		default:
+			a := accountNamed(cfs, v)
+			t, err := a.token()
+			if err != nil {
+				return "", nil, err
+			}
+			x := a.DNSAccount
+			return t, &x, nil
+		}
+	}
+	for {
 		t, err := ui.Input(ui.InputOpts{Title: "Cloudflare API token", Secret: true,
 			Note: "Zone → DNS → Edit (+ SSL and Certificates → Edit for Origin CA) · Enter to skip"})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if t == "" {
-			return "", nil
+			return "", nil, nil
+		}
+		if a := owner(t); a != nil {
+			return t, a, nil
 		}
 		if err := ui.Task("Verifying the token", func(*ui.TaskCtl) error { return cloudflare.New(t).Verify(ctx) }); err != nil {
 			ui.Fail(err.Error())
 			continue
 		}
-		return t, nil
+		return t, nil, nil
 	}
-	return "", nil
 }
 
 // writeCFSyncDirect fetches Cloudflare's lists into a stack that is not
@@ -439,10 +518,18 @@ func (e *env) writeCFSyncDirect(ctx context.Context, dir string) bool {
 		return false
 	}
 	l := edge.Layout{Dir: dir}
-	_ = os.WriteFile(l.RealIP(), []byte(cloudflare.RealIPConf(s.Ranges, time.Now())), 0o644)
+	// Never through a symlink: the stack directory may hold files another
+	// user planted before init (SafeDir refuses the dir itself; this keeps
+	// a planted link at the file from being written through).
+	if err := edge.WriteFileNoFollow(l.RealIP(), []byte(cloudflare.RealIPConf(s.Ranges, time.Now())), 0o644); err != nil {
+		ui.Warning("could not write " + l.RealIP() + ": " + err.Error())
+		return false
+	}
 	if s.AOPCA != "" {
 		_ = os.MkdirAll(filepath.Dir(l.AOPCA()), 0o755)
-		_ = os.WriteFile(l.AOPCA(), []byte(s.AOPCA), 0o644)
+		if err := edge.WriteFileNoFollow(l.AOPCA(), []byte(s.AOPCA), 0o644); err != nil {
+			ui.Warning("could not write " + l.AOPCA() + ": " + err.Error())
+		}
 	}
 	return true
 }
@@ -504,6 +591,10 @@ func (e *env) edgeUp(cmd *cobra.Command, ed *model.Edge, stack edge.Stack, creat
 					"  or in front of it: stop that server first, then ngitool edge up"})
 		}
 	}
+	e.certbotReady(stack.Dir)
+	if err := e.upgradeSecretsMount(stack.Dir); err != nil {
+		return err
+	}
 	for _, p := range stack.Preconditions(ctx, env["EDGE_NETWORK"]) {
 		switch {
 		case p.OK && p.Fixed:
@@ -548,8 +639,47 @@ func (e *env) edgeUp(cmd *cobra.Command, ed *model.Edge, stack edge.Stack, creat
 	return e.adoptEdge(cmd, ed)
 }
 
-// reconnectHint: a recreated network is empty; apps attached through the
-// override come back with `app fix`, plain containers need a connect.
+// upgradeSecretsMount moves a stack still on the old certbot mount (only
+// secrets/cloudflare.ini) to the whole secrets/ directory plus the ngitool
+// binary (EDGE-07), with a diff and a confirm (--yes off a terminal). The
+// old /secrets/cloudflare.ini path keeps resolving, so existing renewal
+// configs keep working. Declined: the stack runs as before.
+func (e *env) upgradeSecretsMount(dir string) error {
+	if edge.SecretsMount(dir) != "file" {
+		return nil
+	}
+	p := edge.Layout{Dir: dir}.Compose()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return err
+	}
+	up, ok := edge.UpgradeSecretsMount(string(b))
+	if !ok {
+		ui.Warning("certbot does not mount secrets/ (EDGE-07): DNS-01 through DNS accounts other than this stack's own token needs ngitool edge upgrade-assets")
+		return nil
+	}
+	ui.Info("certbot mounts only secrets/cloudflare.ini — DNS accounts need secrets/ and the ngitool binary (EDGE-07)")
+	ui.Plain(indentBlock(ui.Diff(ui.UnifiedDiff(p, p, string(b), up))))
+	yes := e.yes
+	if !yes && ui.CanPrompt() {
+		if yes, err = ui.Confirm("Update compose.yaml?", "certbot is recreated with the new mounts; /secrets/cloudflare.ini keeps working", true); err != nil {
+			return err
+		}
+	}
+	if !yes {
+		ui.Hint("kept as it is — later: ngitool edge up --yes, or ngitool edge upgrade-assets (EDGE-07)")
+		return nil
+	}
+	if err := state.WriteFile(p, []byte(up), 0o644); err != nil {
+		return err
+	}
+	ui.Done("compose.yaml: certbot mounts secrets/ and " + edge.BinIn)
+	return nil
+}
+
+// reconnectHint: a recreated network is empty; attached apps (their
+// network lines are in their compose files) come back with `app fix`,
+// plain containers need a connect.
 func (e *env) reconnectHint(network string) {
 	st, err := model.Load(e.paths)
 	if err != nil {
@@ -673,6 +803,9 @@ type edgeStatusJSON struct {
 	Certs     int                     `json:"certificates"`
 	Routes    int                     `json:"routes"`
 	Outdated  []string                `json:"outdatedAssets,omitempty"`
+	// SecretsMount is how certbot mounts secrets: "dir" (secrets/ and the
+	// binary) or "file" (only cloudflare.ini, EDGE-07).
+	SecretsMount string `json:"secretsMount"`
 }
 
 func edgeStatusCmd(e *env, dir *string) *cobra.Command {
@@ -706,6 +839,7 @@ func edgeStatusCmd(e *env, dir *string) *cobra.Command {
 			for _, d := range edge.Outdated(stack.Dir) {
 				s.Outdated = append(s.Outdated, d.Path)
 			}
+			s.SecretsMount = edge.SecretsMount(stack.Dir)
 			if asJSON {
 				return printJSON(s)
 			}
@@ -729,8 +863,8 @@ func edgeStatusCmd(e *env, dir *string) *cobra.Command {
 				ui.Plain("    " + ui.Err(ui.SymDot) + " network " + env["EDGE_NETWORK"] + " " + ui.Err("missing — ngitool edge up --create-network (EDGE-02)"))
 			}
 			var notes []string
-			if !s.Token {
-				notes = append(notes, "no Cloudflare token (DNS records, Let's Encrypt DNS-01, Origin CA off)")
+			if !s.Token && len(st.DNSAccounts) == 0 {
+				notes = append(notes, "no Cloudflare token or DNS account (DNS records, Let's Encrypt DNS-01, Origin CA off)")
 			}
 			if s.ServerIP == "" {
 				notes = append(notes, "SERVER_IP not set (DNS records off)")
@@ -743,6 +877,9 @@ func edgeStatusCmd(e *env, dir *string) *cobra.Command {
 			}
 			if !s.Adopted {
 				ui.Plain("    " + ui.Warn(ui.SymWarn+" its nginx is not adopted yet — ngitool edge up adopts it"))
+			}
+			if s.SecretsMount == "file" {
+				ui.Plain("    " + ui.Warn(ui.SymWarn+" certbot still mounts only secrets/cloudflare.ini — DNS-01 through other DNS accounts needs ngitool edge up (EDGE-07)"))
 			}
 			if len(s.Outdated) > 0 {
 				ui.Plain("    " + ui.Muted(ui.SymInfo+" "+strconv.Itoa(len(s.Outdated))+" stack files differ from this NgiTool's — ngitool edge upgrade-assets"))
@@ -829,10 +966,22 @@ func (l *logFilter) flush() {
 }
 
 func (l *logFilter) line(s string) {
-	if l.host != "" && !strings.Contains(s, " "+l.host+" ") {
+	if l.host != "" && !logLineFor(s, l.host) {
 		return
 	}
 	fmt.Fprintln(ui.Out, ColorLogLine(s))
+}
+
+// logLineFor reports whether a log line is about host: the access-log
+// format carries it as a bare word, nginx's error log as `host: "<h>"`
+// (the request's Host) or `server: <h>,` (the server_name). The error
+// lines are the ones that explain a 502 (`connect() failed … upstream`).
+func logLineFor(s, host string) bool {
+	return strings.Contains(s, " "+host+" ") ||
+		strings.Contains(s, `host: "`+host+`"`) ||
+		strings.Contains(s, `host: "`+host+`:`) ||
+		strings.Contains(s, "server: "+host+",") ||
+		strings.HasSuffix(s, "server: "+host)
 }
 
 var statusRE = regexp.MustCompile(`" (\d{3}) `)

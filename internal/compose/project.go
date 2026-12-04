@@ -61,6 +61,9 @@ type Ctr struct {
 	ConfigFiles []string `json:"configFiles,omitempty"`
 	Networks    []string `json:"networks,omitempty"`
 	Ports       []Port   `json:"ports,omitempty"`
+	// Aliases are the DNS names per network (`docker inspect`), filled by
+	// WithAliases; nil when unknown.
+	Aliases map[string][]string `json:"aliases,omitempty"`
 }
 
 // psFormat is one tab-separated line per container.

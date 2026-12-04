@@ -6,7 +6,7 @@ import "github.com/amirhosseinbanaei/NgiTool/internal/paths"
 // number whenever a document's shape changes (edge case SYS-07).
 const (
 	ConfigSchema = 1
-	StateSchema  = 4
+	StateSchema  = 6
 )
 
 // Config is /etc/ngitool/config.json.
@@ -18,6 +18,9 @@ type Config struct {
 	FrontDoor   string   `json:"frontDoor,omitempty"` // default instance that owns :80/:443
 	Pinned      string   `json:"pinned,omitempty"`    // set by `update --version`, cleared by a plain update
 	Snapshots   int      `json:"snapshots,omitempty"` // snapshots kept per instance (default 20)
+	// PruneAfterNoCache is what `app rebuild --no-cache` prunes afterwards:
+	// "dangling" (build cache nothing uses), "all" (every project's), "off".
+	PruneAfterNoCache string `json:"pruneAfterNoCache,omitempty"`
 }
 
 // DefaultConfig is what a missing config.json means.
@@ -27,6 +30,8 @@ func DefaultConfig() Config {
 		UpdateCheck: true,
 		Channel:     "stable",
 		ScanRoots:   []string{"/home/*", "/root", "/opt", "/srv"},
+
+		PruneAfterNoCache: "dangling",
 	}
 }
 
@@ -64,6 +69,35 @@ var (
 				if _, ok := doc[k]; !ok {
 					doc[k] = []any{}
 				}
+			}
+			return nil
+		},
+		// 4 → 5 (prompt 6): named DNS accounts appear, empty. Domains gain
+		// account and certs (zone certificates), both absent until set.
+		// Secrets are never read here: a migration runs without the edge
+		// directories, so edge stacks' cloudflare.ini files are offered as
+		// accounts at first use instead (EDGE-06).
+		4: func(doc map[string]any) error {
+			if _, ok := doc["dnsAccounts"]; !ok {
+				doc["dnsAccounts"] = []any{}
+			}
+			return nil
+		},
+		// 5 → 6 (prompt 7): attached services' network lines move into the
+		// project's compose file. An app's override path is kept, as
+		// legacyOverride, so its compose runs still pass it; only `ngitool
+		// app inline` moves the lines and deletes the file, never this.
+		5: func(doc map[string]any) error {
+			apps, _ := doc["apps"].([]any)
+			for _, x := range apps {
+				a, ok := x.(map[string]any)
+				if !ok {
+					continue
+				}
+				if ov, ok := a["overridePath"].(string); ok && ov != "" {
+					a["legacyOverride"] = ov
+				}
+				delete(a, "overridePath")
 			}
 			return nil
 		},

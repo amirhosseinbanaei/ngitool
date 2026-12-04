@@ -270,6 +270,21 @@ func TestServiceNameSharedAcrossProjects(t *testing.T) {
 			t.Errorf("%s: %+v", ref, ps)
 		}
 	}
+
+	// An app member whose stored Host is the bare service name (taken before
+	// the app was attached, live: `server web:3005`) is resolved again, not
+	// trusted: "web" is shared by every project on edge.
+	stale := Member{Kind: KindService, Ref: "kavan/web", App: "kavan", Host: "web", Port: 3000}
+	ResolveMember(rep, front, &stale)
+	if stale.Host != "kavan-web" {
+		t.Errorf("stale shared Host of an app member: got %q, want kavan-web", stale.Host)
+	}
+	// The attached alias <app>-<service> is kept as is.
+	attached := Member{Kind: KindService, Ref: "kavan/web", App: "site", Host: "site-web", Port: 3000}
+	ResolveMember(rep, front, &attached)
+	if attached.Host != "site-web" {
+		t.Errorf("attached alias must be kept: got %q", attached.Host)
+	}
 }
 
 func TestHostPortMembers(t *testing.T) {
@@ -432,8 +447,8 @@ func TestStateSchema2GetsAppsAndCerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := Load(p)
-	if err != nil || st.Schema != 4 || st.Apps == nil || st.Certs == nil || st.Domains == nil || st.Edges == nil {
-		t.Fatalf("2 → 4: %+v %v", st, err)
+	if err != nil || st.Schema != 6 || st.Apps == nil || st.Certs == nil || st.Domains == nil || st.Edges == nil || st.DNSAccounts == nil {
+		t.Fatalf("2 → 6: %+v %v", st, err)
 	}
 	st.Apps = append(st.Apps, compose.App{Name: "shop", Attached: map[string]compose.Attach{"web": {Network: "edge", Keys: []string{"default"}}}})
 	c := st.Clone()
@@ -521,5 +536,90 @@ func TestStaticMembers(t *testing.T) {
 	st.Pools[0].Instance = "ctr:front"
 	if ps := CheckPool(st, rep, &st.Pools[0]); !has(ps, "EDGE-04", true) {
 		t.Errorf("a plain container cannot serve static routes: %+v", ps)
+	}
+}
+
+func TestSchema4StateMigratesTo5AndKeepsEveryRoutesTLS(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NGITOOL_ROOT", dir)
+	p := paths.Get()
+	orig, err := os.ReadFile("testdata/state-schema4.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(p.Lib, 0o700)
+	if err := os.WriteFile(p.State, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(p)
+	if err != nil || st.Schema != 6 || st.DNSAccounts == nil {
+		t.Fatalf("4 → 5: %v %+v", err, st)
+	}
+	if len(st.DNSAccounts) != 0 {
+		t.Error("the migration never makes accounts (no secrets are read)")
+	}
+	want := map[string]string{"app.example.com": "app.example.com", "api.example.com": "api.example.com", "shop.example.com": "shop.example.com", "blog.example.org": "blog.example.org"}
+	for id, cert := range want {
+		r := st.Route(id)
+		if r == nil || r.TLS == nil || r.TLS.Name != cert || !strings.HasSuffix(r.TLS.Cert, cert+"/fullchain.pem") {
+			t.Errorf("%s lost its TLS: %+v", id, r)
+		}
+	}
+	if !st.Route("shop.example.com").TLS.AOP {
+		t.Error("AOP kept")
+	}
+	d := st.Domain("example.com")
+	if d == nil || d.Zone == nil || d.Account != "" || d.Certs != (ZoneCerts{}) || d.Cert != "app.example.com" {
+		t.Errorf("domain: %+v", d)
+	}
+	if err := Save(p, st); err != nil {
+		t.Fatal(err)
+	}
+	bak, err := os.ReadFile(p.State + ".schema-4.bak")
+	if err != nil || string(bak) != string(orig) {
+		t.Errorf("the schema 4 original is kept once as .schema-4.bak: %v", err)
+	}
+	b, _ := os.ReadFile(p.State)
+	if !strings.Contains(string(b), `"schema": 6`) || !strings.Contains(string(b), `"dnsAccounts": []`) || strings.Contains(string(b), `"certs": {}`) {
+		t.Errorf("saved:\n%s", b)
+	}
+	again, err := Load(p)
+	if err != nil || len(again.Routes) != 4 || len(again.Certs) != 4 {
+		t.Fatalf("reload: %v", err)
+	}
+}
+
+// 5 → 6 (prompt 7): an app's override path is kept as legacyOverride, so
+// its compose runs still pass it until `ngitool app inline`.
+func TestStateSchema5KeepsTheOverrideAsLegacy(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NGITOOL_ROOT", dir)
+	p := paths.Get()
+	if err := os.MkdirAll(filepath.Dir(p.State), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := `{"schema":5,"apps":[{"name":"shop","projectName":"shop","workingDir":"/srv/shop","files":["/srv/shop/compose.yaml"],` +
+		`"overridePath":"/var/lib/ngitool/overrides/shop.yaml","attachedServices":{"web":{"network":"edge","alias":"shop-web","keys":["default"]}},"linkedAt":"x"},` +
+		`{"name":"plain","projectName":"plain","workingDir":"/srv/plain","files":["/srv/plain/compose.yaml"],"linkedAt":"x"}]}`
+	if err := os.WriteFile(p.State, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := st.App("shop")
+	if a == nil || a.LegacyOverride != "/var/lib/ngitool/overrides/shop.yaml" || a.Attached["web"].File != "" || st.App("plain").LegacyOverride != "" {
+		t.Fatalf("migrated: %+v", st.Apps)
+	}
+	if got := a.Compose().Files; len(got) != 2 || got[1] != a.LegacyOverride {
+		t.Errorf("compose runs still pass it: %v", got)
+	}
+	if err := Save(p, st); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p.State)
+	if strings.Contains(string(b), "overridePath") || !strings.Contains(string(b), `"legacyOverride": "/var/lib/ngitool/overrides/shop.yaml"`) {
+		t.Errorf("saved:\n%s", b)
 	}
 }

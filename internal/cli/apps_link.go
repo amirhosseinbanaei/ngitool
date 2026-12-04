@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -164,13 +163,9 @@ func (e *env) appLink(cmd *cobra.Command, o *linkOpts, args []string, scan bool)
 
 var errSkip = errors.New("skipped")
 
-// currentUser is who runs NgiTool (root, normally).
-func currentUser() string {
-	if u, err := user.Current(); err == nil {
-		return u.Username
-	}
-	return strconv.Itoa(os.Geteuid())
-}
+// currentUser is who runs NgiTool: root normally, the sudo caller when it
+// runs through sudo (their projects are theirs, not "other users'").
+func currentUser() string { return whoInvoked().Name }
 
 // scanRoots are config.json scanRoots, else the defaults.
 func scanRoots(e *env) []string {
@@ -287,9 +282,9 @@ func candidateAt(arg string, ctrs []compose.Ctr) (compose.Candidate, error) {
 func expandPath(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "~" || strings.HasPrefix(s, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
+		home := whoInvoked().Home // the sudo caller's home, not /root
+		if home == "" {
+			return "", errors.New("cannot expand ~: no home directory")
 		}
 		s = filepath.Join(home, strings.TrimPrefix(s, "~"))
 	}
@@ -514,7 +509,7 @@ func (e *env) linkOne(ctx context.Context, st *model.State, c compose.Candidate,
 		if len(usable) > 1 && tty {
 			var opts []ui.Option
 			for _, f := range c.Files {
-				opts = append(opts, fileRow(c, f))
+				opts = append(opts, fileRow(c, f, e.paths.Overrides))
 			}
 			from := "pre-selected from what runs now"
 			if len(c.Labeled) == 0 {
@@ -534,6 +529,10 @@ func (e *env) linkOne(ctx context.Context, st *model.State, c compose.Candidate,
 			}
 		}
 	}
+	// An override NgiTool (or the edge CLI) wrote is not one of the
+	// project's files: it is kept as the app's legacy override, and app
+	// inline moves its lines into the project's compose file.
+	files, legacy := e.splitOverride(files)
 	if len(files) == 0 {
 		return nil, fmt.Errorf("%s: no compose file to use — pass --file", c.Dir)
 	}
@@ -546,6 +545,9 @@ func (e *env) linkOne(ctx context.Context, st *model.State, c compose.Candidate,
 		return nil, err
 	}
 	p := compose.Project{Name: project, Dir: c.Dir, Files: files}
+	if legacy != "" {
+		p.Files = append(append([]string{}, files...), legacy)
+	}
 	// c. profiles: none by default
 	profiles := o.profiles
 	if len(profiles) == 0 && tty {
@@ -587,7 +589,7 @@ func (e *env) linkOne(ctx context.Context, st *model.State, c compose.Candidate,
 	} else if taken(name) {
 		return nil, &UsageError{Msg: "an app named " + name + " exists already"}
 	}
-	a := compose.App{Name: name, Project: project, WorkingDir: c.Dir, Files: files, Profiles: profiles, EnvFiles: o.envFiles, Owner: c.Owner, LinkedAt: stamp()}
+	a := compose.App{Name: name, Project: project, WorkingDir: c.Dir, Files: files, LegacyOverride: legacy, Profiles: profiles, EnvFiles: o.envFiles, Owner: c.Owner, LinkedAt: stamp()}
 	// e. plan, then save
 	pairs := [][2]string{{"Project", project + ui.Muted("  -p "+project)}, {"Directory", c.Dir}}
 	for i, f := range files {
@@ -596,6 +598,9 @@ func (e *env) linkOne(ctx context.Context, st *model.State, c compose.Candidate,
 			k = "Files"
 		}
 		pairs = append(pairs, [2]string{k, strconv.Itoa(i+1) + ". " + f})
+	}
+	if legacy != "" {
+		pairs = append(pairs, [2]string{"", strconv.Itoa(len(files)+1) + ". " + legacy + ui.Muted("  old override, kept last until ngitool app inline")})
 	}
 	if len(profiles) > 0 {
 		pairs = append(pairs, [2]string{"Profiles", strings.Join(profiles, ", ")})
@@ -638,10 +643,14 @@ func (e *env) linkOne(ctx context.Context, st *model.State, c compose.Candidate,
 		return nil, err
 	}
 	ui.Done("Linked " + ui.Bold(name) + ui.Muted(" → "+c.Dir))
+	if legacy != "" {
+		ui.Warning(name + "'s containers were started with " + legacy + ", an override file NgiTool no longer writes: it stays the last -f for now " + ui.Muted("(DOCK-07)"))
+		ui.Hint(ui.SymArrow + " move its lines into the project's compose file: ngitool app inline " + name)
+	}
 	return &a, nil
 }
 
-func fileRow(c compose.Candidate, f compose.File) ui.Option {
+func fileRow(c compose.Candidate, f compose.File, overrides string) ui.Option {
 	label := filepath.Base(f.Path)
 	if filepath.Dir(f.Path) != c.Dir {
 		label = f.Path
@@ -656,6 +665,9 @@ func fileRow(c compose.Candidate, f compose.File) ui.Option {
 		o.Hint = f.Word + " variant"
 	case compose.RoleExtra:
 		o.Hint = "from the running containers' label"
+	}
+	if compose.IsOverrideFile(f.Path, overrides) {
+		o.Hint = "old override — kept apart; ngitool app inline moves it into the project"
 	}
 	if contains(c.Labeled, f.Path) {
 		o.Badge = "running"
@@ -754,7 +766,7 @@ func (e *env) serveNow(cmd *cobra.Command, a compose.App) error {
 
 // appRows are the "Linked apps" member source: <app>/<service>:<port>
 // with state and network chips; a service off the instance's network is
-// attached through the override when picked (route add asks).
+// attached when picked: marked lines in its compose file (route add asks).
 func appRows(st *model.State, rep *discover.Report, in *discover.Instance) []pickRow {
 	var rows []pickRow
 	for _, a := range st.Apps {

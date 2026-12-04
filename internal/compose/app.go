@@ -7,14 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 )
 
 // App is a linked compose project (state.json "apps"). It replaces the
 // legacy apps/ symlink folder: the files are referenced where they live,
-// in merge order, and NgiTool's override is passed last.
+// in merge order. Since prompt 7 an attached service's network lines live
+// in the project's own compose file (edit.go), so a plain docker compose
+// up keeps it on its nginx network.
 type App struct {
 	Name       string   `json:"name"`
 	Project    string   `json:"projectName"`
@@ -22,10 +23,12 @@ type App struct {
 	Files      []string `json:"files"`
 	Profiles   []string `json:"profiles,omitempty"`
 	EnvFiles   []string `json:"envFiles,omitempty"` // only when explicitly chosen
-	// Override is NgiTool's file, /var/lib/ngitool/overrides/<app>.yaml;
-	// it exists while a service is attached or a config is externalized.
-	Override string            `json:"overridePath,omitempty"`
-	Attached map[string]Attach `json:"attachedServices,omitempty"`
+	// LegacyOverride is an override file the app still runs with: prompt
+	// 4's /var/lib/ngitool/overrides/<app>.yaml, or a migrated legacy
+	// apps/<app>/edge.override.yaml. It is passed as the last -f until
+	// `ngitool app inline` moves its lines into the project's file.
+	LegacyOverride string            `json:"legacyOverride,omitempty"`
+	Attached       map[string]Attach `json:"attachedServices,omitempty"`
 	// Mounts are externalized nginx configs (CONF-06), by service.
 	Mounts   map[string][]Mount `json:"mounts,omitempty"`
 	Owner    string             `json:"owner,omitempty"`
@@ -38,9 +41,13 @@ type Attach struct {
 	Network string   `json:"network"`
 	Alias   string   `json:"alias"` // <app>-<service>: what routes use, never an IP (DOCK-16)
 	Keys    []string `json:"keys"`  // the service's own network keys, kept so it stays on them
-	// Manual: the user pasted the snippet into their own file; the
-	// override leaves the service out.
+	// Manual: the user pasted the snippet into their own file; NgiTool
+	// wrote nothing and checks only the network.
 	Manual bool `json:"manual,omitempty"`
+	// File is the compose file holding NgiTool's marked lines for the
+	// service, Key the network key used in it.
+	File string `json:"file,omitempty"`
+	Key  string `json:"key,omitempty"`
 }
 
 // Mount is a host directory bind-mounted over a path in the container.
@@ -48,6 +55,7 @@ type Mount struct {
 	Source   string `json:"source"`
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"readOnly,omitempty"`
+	File     string `json:"file,omitempty"` // the compose file holding the marked lines
 }
 
 // LastAction is the last lifecycle command NgiTool ran on the app.
@@ -58,37 +66,52 @@ type LastAction struct {
 	Services []string `json:"services,omitempty"`
 }
 
-// NeedsOverride reports whether the app has anything for the override.
-func (a App) NeedsOverride() bool { return len(a.overridden()) > 0 || len(a.Mounts) > 0 }
+// Compose is the app as every compose run sees it: the project's own
+// files, plus a legacy override until `ngitool app inline` (DOCK-07).
+func (a App) Compose() Project {
+	return Project{Name: a.Project, Dir: a.WorkingDir, Files: a.Expected(), Profiles: a.Profiles, EnvFiles: a.EnvFiles}
+}
 
-// overridden are the attachments the override carries.
-func (a App) overridden() map[string]Attach {
-	out := map[string]Attach{}
-	for s, at := range a.Attached {
-		if !at.Manual {
-			out[s] = at
+// Expected is the -f list a container of the app is started with.
+func (a App) Expected() []string {
+	out := append([]string{}, a.Files...)
+	if a.LegacyOverride != "" && !contains(out, a.LegacyOverride) {
+		out = append(out, a.LegacyOverride)
+	}
+	return out
+}
+
+// OwnFiles are the app's files without any override file.
+func (a App) OwnFiles(overrides string) []string {
+	var out []string
+	for _, f := range a.Files {
+		if !IsOverrideFile(f, overrides) {
+			out = append(out, f)
 		}
 	}
 	return out
 }
 
-// Compose is the app as every compose run sees it: the override is always
-// included when the app has one (DOCK-07).
-func (a App) Compose() Project {
-	p := Project{Name: a.Project, Dir: a.WorkingDir, Files: a.Files, Profiles: a.Profiles, EnvFiles: a.EnvFiles}
-	if a.NeedsOverride() {
-		p.Override = a.Override
-	}
-	return p
-}
-
-// Expected is the -f list a container of the app should carry.
-func (a App) Expected() []string {
-	out := append([]string{}, a.Files...)
-	if a.NeedsOverride() && a.Override != "" {
-		out = append(out, a.Override)
+// Overrides are the override files the app still runs with: the legacy
+// one, and any in Files (a migrated edge.override.yaml as a second -f).
+func (a App) Overrides(overrides string) []string {
+	var out []string
+	for _, f := range a.Expected() {
+		if f == a.LegacyOverride || IsOverrideFile(f, overrides) {
+			out = append(out, f)
+		}
 	}
 	return out
+}
+
+// IsOverrideFile reports whether path is an override NgiTool (or the
+// legacy edge CLI) wrote: a file in NgiTool's overrides directory, or an
+// edge.override.yaml.
+func IsOverrideFile(path, overrides string) bool {
+	if filepath.Base(path) == "edge.override.yaml" {
+		return true
+	}
+	return overrides != "" && filepath.Clean(filepath.Dir(path)) == filepath.Clean(overrides)
 }
 
 // Alias is the name a service of app gets on an nginx network (DOCK-16).
@@ -119,8 +142,8 @@ func UniqueName(base string, taken func(string) bool) string {
 
 // ---- override -------------------------------------------------------------
 
-// Meta is the JSON in the override's "# ngitool:" comment line, so the
-// file says on its own what it does and can be read back.
+// Meta is the JSON in a prompt 4 override's "# ngitool:" comment line;
+// `ngitool app inline` reads it back when the YAML says less.
 type Meta struct {
 	App      string             `json:"app"`
 	Services map[string]Attach  `json:"services,omitempty"`
@@ -129,7 +152,7 @@ type Meta struct {
 
 const metaPrefix = "# ngitool: "
 
-// NetKey is the network's key inside the override.
+// NetKey is the key NgiTool gives a network in a compose file.
 func NetKey(network string) string {
 	var b strings.Builder
 	for _, r := range network {
@@ -144,69 +167,6 @@ func NetKey(network string) string {
 
 // q quotes a scalar for YAML (a JSON string is a valid YAML scalar).
 func q(s string) string { b, _ := json.Marshal(s); return string(b) }
-
-// RenderOverride ports cli/src/apps.mjs overrideYaml: each attached
-// service keeps its own network keys (so it does not fall off its default
-// network) and joins the instance's network with its alias; externalized
-// configs are bind mounts. The project's own files are never touched.
-func RenderOverride(a App) string {
-	attached := a.overridden()
-	meta, _ := json.Marshal(Meta{App: a.Name, Services: attached, Mounts: a.Mounts})
-	var b strings.Builder
-	b.WriteString("# Managed by NgiTool — the override of app \"" + a.Name + "\".\n")
-	b.WriteString("# Passed as the last -f by every `ngitool app` command; the project's own compose files are never edited.\n")
-	b.WriteString("# A plain `docker compose up` in the project leaves it out: run `ngitool app up " + a.Name + "` instead (DOCK-07).\n")
-	b.WriteString(metaPrefix + string(meta) + "\n")
-	b.WriteString("services:\n")
-	names := map[string]bool{}
-	for s := range attached {
-		names[s] = true
-	}
-	for s := range a.Mounts {
-		names[s] = true
-	}
-	var svcs []string
-	for s := range names {
-		svcs = append(svcs, s)
-	}
-	sort.Strings(svcs)
-	nets := map[string]bool{}
-	for _, s := range svcs {
-		b.WriteString("  " + q(s) + ":\n")
-		if at, ok := attached[s]; ok {
-			key := NetKey(at.Network)
-			nets[at.Network] = true
-			b.WriteString("    networks:\n")
-			for _, k := range at.Keys {
-				if k != key {
-					b.WriteString("      " + q(k) + ": {}\n")
-				}
-			}
-			b.WriteString("      " + q(key) + ":\n        aliases: [" + q(at.Alias) + "]\n")
-		}
-		if ms := a.Mounts[s]; len(ms) > 0 {
-			b.WriteString("    volumes:\n")
-			for _, m := range ms {
-				b.WriteString("      - type: bind\n        source: " + q(m.Source) + "\n        target: " + q(m.Target) + "\n")
-				if m.ReadOnly {
-					b.WriteString("        read_only: true\n")
-				}
-			}
-		}
-	}
-	if len(nets) > 0 {
-		var ns []string
-		for n := range nets {
-			ns = append(ns, n)
-		}
-		sort.Strings(ns)
-		b.WriteString("networks:\n")
-		for _, n := range ns {
-			b.WriteString("  " + q(NetKey(n)) + ":\n    name: " + q(n) + "\n    external: true\n")
-		}
-	}
-	return b.String()
-}
 
 // ParseMeta reads the "# ngitool:" line back.
 func ParseMeta(text string) (Meta, error) {
@@ -223,7 +183,7 @@ func ParseMeta(text string) (Meta, error) {
 }
 
 // ManualSnippet ports cli/src/apps.mjs manualSnippet: the lines to paste
-// into the project's own compose file instead of using the override.
+// into the project's own compose file when NgiTool does not edit it.
 func ManualSnippet(service string, at Attach) string {
 	lines := []string{"services:", "  " + service + ":", "    networks:"}
 	for _, k := range at.Keys {
@@ -234,7 +194,7 @@ func ManualSnippet(service string, at Attach) string {
 	return strings.Join(lines, "\n")
 }
 
-// OverridePath is where app's override lives.
+// OverridePath is where prompt 4 kept app's override.
 func OverridePath(dir, app string) string { return filepath.Join(dir, app+".yaml") }
 
 // Missing are the app's files that no longer exist (DOCK-10).

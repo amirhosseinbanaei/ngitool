@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	Repo                = "amirhosseinbanaei/NgiTool"
+	Repo                = "amirhosseinbanaei/ngitool"
 	DefaultReleasesURL  = "https://api.github.com/repos/" + Repo + "/releases?per_page=100"
 	DefaultDownloadBase = "https://github.com/" + Repo + "/releases/download"
 
@@ -173,11 +173,40 @@ func (c *Client) Releases(ctx context.Context) ([]Release, error) {
 // Latest is the newest release, including prereleases only when asked.
 func Latest(rs []Release, prerelease bool) (Release, bool) {
 	for _, r := range rs {
-		if prerelease || !(r.Prerelease || version.IsPrerelease(r.Tag)) {
+		if prerelease || !IsPre(r) {
 			return r, true
 		}
 	}
 	return Release{}, false
+}
+
+// IsPre is a release GitHub marks as a prerelease or whose tag has a
+// semver prerelease part (v1.0.0-test.2 can be GitHub's "Latest").
+func IsPre(r Release) bool { return r.Prerelease || version.IsPrerelease(r.Tag) }
+
+// WantsPrereleases says whether prereleases are candidates: the channel is
+// "prerelease", or the running binary is itself a prerelease build — then
+// newer prereleases are its natural updates and a stable-only view would
+// say "no releases" while v1.0.0-test.3 is out.
+func WantsPrereleases(channelPrerelease bool, current string) bool {
+	return channelPrerelease || (current != "" && version.IsPrerelease(current))
+}
+
+// Pick is the release an update would install for this channel and the
+// running version.
+func Pick(rs []Release, channelPrerelease bool, current string) (Release, bool) {
+	return Latest(rs, WantsPrereleases(channelPrerelease, current))
+}
+
+// CountPre is how many of rs are prereleases.
+func CountPre(rs []Release) int {
+	n := 0
+	for _, r := range rs {
+		if IsPre(r) {
+			n++
+		}
+	}
+	return n
 }
 
 // Find is the release with this tag ("v" optional).
@@ -419,10 +448,58 @@ func Notes(body string, n int) []string {
 	return out
 }
 
+// InsecureURLError is a releases or download URL that is not https (a
+// mirror serves its own checksums.txt, so plain http gives no integrity).
+type InsecureURLError struct{ URL string }
+
+func (e *InsecureURLError) Error() string {
+	return fmt.Sprintf("refusing %s: releases and downloads must use https (plain http is allowed only for 127.0.0.1/localhost mirrors)", e.URL)
+}
+
+// CheckURL accepts https, and http only to a loopback host (an offline
+// test mirror).
+func CheckURL(u string) error {
+	p, err := url.Parse(u)
+	if err != nil {
+		return &InsecureURLError{URL: u}
+	}
+	switch p.Scheme {
+	case "https":
+		return nil
+	case "http":
+		switch p.Hostname() {
+		case "127.0.0.1", "localhost", "::1":
+			return nil
+		}
+	}
+	return &InsecureURLError{URL: u}
+}
+
+// noDowngrade refuses a redirect to a URL CheckURL would refuse (https →
+// http), and stops after 10 hops like the default policy.
+func noDowngrade(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return CheckURL(req.URL.String())
+}
+
 func (c *Client) get(ctx context.Context, u string, api bool) ([]byte, error) {
+	if err := CheckURL(u); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	if hc.CheckRedirect == nil {
+		cp := *hc
+		cp.CheckRedirect = noDowngrade
+		hc = &cp
 	}
 	req.Header.Set("User-Agent", "ngitool/"+version.Version)
 	if api {
@@ -432,8 +509,12 @@ func (c *Client) get(ctx context.Context, u string, api bool) ([]byte, error) {
 			req.Header.Set("Authorization", "Bearer "+c.Token)
 		}
 	}
-	res, err := c.HTTP.Do(req)
+	res, err := hc.Do(req)
 	if err != nil {
+		var ie *InsecureURLError
+		if errors.As(err, &ie) {
+			return nil, ie
+		}
 		return nil, &UnreachableError{URL: u, Err: err}
 	}
 	defer res.Body.Close()

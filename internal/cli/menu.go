@@ -24,11 +24,12 @@ type Group struct {
 }
 
 var groups = []Group{
+	{ID: "dashboard", Title: "DASHBOARD", Label: "Dashboard", Note: "the full-screen view ngitool opens on a terminal"},
 	{ID: "routes", Title: "ROUTES", Label: "Routes", Note: "hosts and paths to containers, services and ports"},
 	{ID: "lb", Title: "LOAD BALANCING", Label: "Load balancing", Note: "pools, members, drain, blue/green, health"},
 	{ID: "apps", Title: "APPS", Label: "Apps", Note: "compose projects: link, start, rebuild, fix"},
 	{ID: "edge", Title: "EDGE STACK", Label: "Edge stack", Note: "NgiTool's own nginx + certbot: create, run, logs, static folders"},
-	{ID: "certs", Title: "CERTIFICATES & DNS", Label: "Certificates & DNS", Note: "Let's Encrypt, Origin CA, renew, AOP, Cloudflare domains"},
+	{ID: "certs", Title: "CERTIFICATES & DNS", Label: "Certificates & DNS", Note: "Let's Encrypt, Origin CA, zone certificates, renew, AOP, DNS accounts"},
 	{ID: "apply", Title: "APPLY", Label: "Apply & roll back", Note: "diff, apply, snapshots, nginx -t, reload"},
 	{ID: "instances", Title: "INSTANCES", Label: "Instances", Note: "every nginx on this server: scan, list, inspect, adopt"},
 	{ID: "server", Title: "SERVER", Label: "This server", Note: "check what this machine has"},
@@ -44,8 +45,10 @@ type MenuItem struct {
 }
 
 var menuItems = []MenuItem{
+	{Group: "dashboard", Label: "Open the dashboard", Hint: "routes, apps, certificates, DNS and health in one screen", Args: []string{"tui"}},
 	{Group: "routes", Label: "Add a route", Hint: "hostname → containers, services or ports; two or more make a pool", Args: []string{"route", "add"}},
 	{Group: "routes", Label: "List routes", Hint: "by instance and host, with the last probe", Args: []string{"route", "ls"}},
+	{Group: "routes", Label: "Check routes now", Hint: "probe every route through its instance", Args: []string{"route", "check"}},
 	{Group: "routes", Label: "Edit a route", Hint: "the wizard again, filled in", Args: []string{"route", "edit"}},
 	{Group: "routes", Label: "Disable a route", Hint: "stop serving it, keep it in state", Args: []string{"route", "disable"}},
 	{Group: "routes", Label: "Enable a route", Hint: "serve a disabled route again", Args: []string{"route", "enable"}},
@@ -66,8 +69,9 @@ var menuItems = []MenuItem{
 	{Group: "apps", Label: "Link", Hint: "pick compose projects from every one on this server", Args: []string{"app", "link"}},
 	{Group: "apps", Label: "Scan", Hint: "the same checklist, several at once", Args: []string{"app", "scan"}},
 	{Group: "apps", Label: "List", Hint: "state, network, routes of every linked app", Args: []string{"app", "ls"}},
-	{Group: "apps", Label: "Fix detached", Hint: "recreate apps started without NgiTool's override (DOCK-07)", Args: []string{"app", "fix"}},
-	{Group: "edge", Label: "Set up the edge stack", Hint: "write it, pick the network, Cloudflare token, ACME email, public IP", Args: []string{"edge", "init"}},
+	{Group: "apps", Label: "Fix detached", Hint: "re-add NgiTool's network lines, recreate what left the network (DOCK-07)", Args: []string{"app", "fix"}},
+	{Group: "apps", Label: "Inline old overrides", Hint: "move override files into the projects' compose files", Args: []string{"app", "inline"}},
+	{Group: "edge", Label: "Set up the edge stack", Hint: "write it, pick the network, Cloudflare account, ACME email, public IP", Args: []string{"edge", "init"}},
 	{Group: "edge", Label: "Status", Hint: "services, network, Cloudflare and ACME settings, certificates", Args: []string{"edge", "status"}},
 	{Group: "edge", Label: "Start / update", Hint: "docker compose up -d, then adopt its nginx", Args: []string{"edge", "up"}},
 	{Group: "edge", Label: "Restart", Hint: "nginx and certbot", Args: []string{"edge", "restart"}},
@@ -82,7 +86,13 @@ var menuItems = []MenuItem{
 	{Group: "certs", Label: "Renew now", Hint: "Let's Encrypt certificates that are due (certbot also does it every 12h)", Args: []string{"cert", "renew"}},
 	{Group: "certs", Label: "Remove a certificate", Hint: "switch or remove the routes using it", Args: []string{"cert", "rm"}},
 	{Group: "certs", Label: "certbot's view", Hint: "certbot certificates", Args: []string{"certbot", "certificates"}},
-	{Group: "certs", Label: "Domains", Hint: "Cloudflare zones and default certificates", Args: []string{"domain", "ls"}},
+	{Group: "certs", Label: "One certificate per zone", Hint: "move every route of a zone onto its zone certificate (dry run first)", Args: []string{"cert", "consolidate", "--dry-run"}},
+	{Group: "certs", Label: "Domains", Hint: "zones with their DNS account and zone certificates", Args: []string{"domain", "ls"}},
+	{Group: "certs", Label: "Add a domain", Hint: "record a zone, its DNS account and (optionally) its zone certificate", Args: []string{"domain", "add"}},
+	{Group: "certs", Label: "DNS accounts", Hint: "Cloudflare, DigitalOcean, Hetzner, manual — any number of each", Args: []string{"dns", "account", "ls"}},
+	{Group: "certs", Label: "Add a DNS account", Hint: "kind, name, token (verified, never shown again)", Args: []string{"dns", "account", "add"}},
+	{Group: "certs", Label: "Verify DNS accounts", Hint: "each token, and the permissions it lacks", Args: []string{"dns", "account", "verify"}},
+	{Group: "certs", Label: "DNS zones", Hint: "the zones each account can see", Args: []string{"dns", "zones"}},
 	{Group: "apply", Label: "Diff", Hint: "what apply would change, hand edits", Args: []string{"diff"}},
 	{Group: "apply", Label: "Apply", Hint: "re-render from state", Args: []string{"apply"}},
 	{Group: "apply", Label: "Roll back", Hint: "pick a snapshot", Args: []string{"rollback"}},
@@ -94,7 +104,7 @@ var menuItems = []MenuItem{
 	{Group: "instances", Label: "Adopt", Hint: "let NgiTool write to an instance", Args: []string{"instance", "adopt"}},
 	{Group: "instances", Label: "Release", Hint: "remove every NgiTool file from an instance", Args: []string{"instance", "release"}},
 	{Group: "instances", Label: "Externalize", Hint: "copy a baked-in config out of the image so it can be adopted (CONF-06)", Args: []string{"instance", "externalize"}},
-	{Group: "server", Label: "Doctor", Hint: "root, docker, compose v2, ss, front door, configs, state dir, updates", Args: []string{"doctor"}},
+	{Group: "server", Label: "Doctor", Hint: "root, docker, compose v2, ss, front door, configs, DNS accounts, certificates, state dir, updates", Args: []string{"doctor"}},
 	{Group: "server", Label: "Migrate from nginx-edge", Hint: "dry run first: the mapping, nginx -t, the effective config compared", Args: []string{"migrate", "edge", "--dry-run"}},
 	{Group: "tool", Label: "Update", Hint: "install the latest release", Args: []string{"update"}},
 	{Group: "tool", Label: "Check for updates", Hint: "compare with the latest release", Args: []string{"update", "--check"}},
@@ -131,7 +141,8 @@ func groupItems(e *env, group string) []MenuItem {
 	return items
 }
 
-// runMenu is `ngitool` on a terminal: banner, then groups, then actions.
+// runMenu is `ngitool menu` (and `ngitool` on a TERM=dumb terminal):
+// banner, then groups, then actions.
 // Esc goes back one level; at the top it quits.
 func runMenu(e *env) error {
 	ui.Banner(version.Version, bannerStatus())

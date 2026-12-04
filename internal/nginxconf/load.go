@@ -77,7 +77,7 @@ func (d DumpSource) Glob(pattern string) ([]string, error) {
 	for p := range d {
 		if ok, err := path.Match(pattern, p); err != nil {
 			return nil, err
-		} else if ok {
+		} else if ok && !hiddenMatch(pattern, p) {
 			out = append(out, p)
 		}
 	}
@@ -207,10 +207,33 @@ func (f FileSource) Glob(pattern string) ([]string, error) {
 	}
 	out := make([]string, 0, len(matches))
 	for _, m := range matches {
-		out = append(out, dir+strings.TrimPrefix(m, hdir))
+		p := dir + strings.TrimPrefix(m, hdir)
+		if hiddenMatch(pattern, p) {
+			continue
+		}
+		out = append(out, p)
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// hiddenMatch reports whether glob(3), as nginx calls it (flags 0, no
+// GLOB_PERIOD), would skip match: a wildcard never matches a leading dot,
+// so `include sites-enabled/*;` does not read `.default.swp` or a
+// `.name.tmp-*` left by an interrupted write. filepath.Glob does match
+// them. A pattern component that itself starts with "." keeps its match.
+func hiddenMatch(pattern, match string) bool {
+	pc := strings.Split(pattern, "/")
+	mc := strings.Split(match, "/")
+	if len(pc) != len(mc) {
+		return false
+	}
+	for i := range pc {
+		if strings.HasPrefix(mc[i], ".") && !strings.HasPrefix(pc[i], ".") && strings.ContainsAny(pc[i], "*?[") {
+			return true
+		}
+	}
+	return false
 }
 
 func under(p, dir string) bool {

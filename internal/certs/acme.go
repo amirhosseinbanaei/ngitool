@@ -153,7 +153,14 @@ type Issue struct {
 	Challenge   string   // http or dns
 	Email       string
 	Webroot     string // HTTP-01: the webroot as certbot sees it
-	Credentials string // DNS-01: the cloudflare.ini as certbot sees it
+	Credentials string // DNS-01 through Cloudflare: the .ini as certbot sees it
+	// DNS-01 through another provider: certbot --manual with these hooks
+	// (`ngitool dns acme-hook auth|cleanup --account A`), stored in the
+	// renewal config so renewals run them again.
+	AuthHook, CleanupHook string
+	// Expand: the certificate exists under Name and gets more names
+	// (a zone certificate learning *.sub.zone).
+	Expand      bool
 	Propagation string // seconds
 	Staging     bool   // the integration test never asks the real CA
 	// Authenticator overrides HTTP-01's: "nginx" for host certbot with the
@@ -184,6 +191,10 @@ func (i Issue) CertbotArgs() ([]string, error) {
 			how = []string{"--webroot", "--webroot-path", i.Webroot}
 		}
 	case DNS01:
+		if i.AuthHook != "" {
+			how = []string{"--manual", "--preferred-challenges", "dns", "--manual-auth-hook", i.AuthHook, "--manual-cleanup-hook", i.CleanupHook}
+			break
+		}
 		how = []string{"--dns-cloudflare", "--dns-cloudflare-credentials", i.Credentials,
 			"--dns-cloudflare-propagation-seconds", firstNonEmpty(i.Propagation, "30")}
 	default:
@@ -195,6 +206,9 @@ func (i Issue) CertbotArgs() ([]string, error) {
 		args = append(args, "-d", n)
 	}
 	args = append(args, "--email", i.Email, "--agree-tos", "--no-eff-email", "--non-interactive", "--keep-until-expiring")
+	if i.Expand {
+		args = append(args, "--expand")
+	}
 	if i.Staging {
 		args = append(args, "--staging")
 	}

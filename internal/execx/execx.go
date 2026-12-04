@@ -21,8 +21,16 @@ const TailLines = 12
 
 // ComposeScrub are the variables that must not leak into a child compose run:
 // an inherited COMPOSE_PROJECT_NAME makes `docker compose` act on the wrong
-// project (edge case DOCK-08).
-var ComposeScrub = []string{"COMPOSE_PROJECT_NAME", "COMPOSE_FILE"}
+// project (edge case DOCK-08); COMPOSE_PROFILES, COMPOSE_ENV_FILES,
+// COMPOSE_PATH_SEPARATOR and the rest change what `app up` starts, while
+// NgiTool passes every -p, -f, --env-file and --profile itself. Only the
+// ones that tune how compose talks, not what it runs, are kept.
+//
+// An entry ending in "*" is a prefix; one starting with "!" is kept even
+// when a prefix matches. DOCKER_CONTEXT is deliberately not scrubbed: the
+// scan's plain `docker` calls honour it, and compose must talk to the same
+// daemon the scan saw.
+var ComposeScrub = []string{"COMPOSE_*", "!COMPOSE_HTTP_TIMEOUT", "!COMPOSE_PARALLEL_LIMIT"}
 
 // Opts configures one run.
 type Opts struct {
@@ -133,16 +141,38 @@ func Must(ctx context.Context, name string, args []string, o Opts) (Result, erro
 
 // Environ builds a child environment: base, minus scrubbed names, plus add.
 func Environ(base, add, scrub []string) []string {
-	drop := map[string]bool{}
+	drop, keep := map[string]bool{}, map[string]bool{}
+	var prefixes []string
 	for _, k := range scrub {
-		drop[k] = true
+		switch {
+		case strings.HasPrefix(k, "!"):
+			keep[k[1:]] = true
+		case strings.HasSuffix(k, "*"):
+			prefixes = append(prefixes, strings.TrimSuffix(k, "*"))
+		default:
+			drop[k] = true
+		}
 	}
 	for _, kv := range add {
 		drop[keyOf(kv)] = true
 	}
+	dropped := func(k string) bool {
+		if drop[k] {
+			return true
+		}
+		if keep[k] {
+			return false
+		}
+		for _, p := range prefixes {
+			if strings.HasPrefix(k, p) {
+				return true
+			}
+		}
+		return false
+	}
 	out := make([]string, 0, len(base)+len(add))
 	for _, kv := range base {
-		if !drop[keyOf(kv)] {
+		if !dropped(keyOf(kv)) {
 			out = append(out, kv)
 		}
 	}

@@ -1,6 +1,6 @@
 # NgiTool build output (make build, make release-local)
 dist/
 
-# Local tooling
-.claude/
-prompts/
+# Local tooling state
+.claude/worktrees/
+.claude/settings.local.json

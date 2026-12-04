@@ -207,3 +207,29 @@ func TestNetworksDuplicatesAndConflicts(t *testing.T) {
 		t.Errorf("command: %s", c)
 	}
 }
+
+func TestSecretsMountUpgrade(t *testing.T) {
+	if got := secretsMountOf(string(File("compose.yaml"))); got != "dir" {
+		t.Fatalf("the embedded compose.yaml mounts secrets/ and the binary: %q", got)
+	}
+	old := "  certbot:\n    volumes:\n      - ./data/acme:/var/acme\n      - ./secrets/cloudflare.ini:/secrets/cloudflare.ini:ro\n    security_opt: []\n"
+	if secretsMountOf(old) != "file" {
+		t.Error("the old single-file mount is EDGE-07")
+	}
+	up, ok := UpgradeSecretsMount(old)
+	if !ok || secretsMountOf(up) != "dir" || !strings.Contains(up, "      - ./secrets:/secrets:ro\n      - type: bind\n        source: ${NGITOOL_BIN:-/usr/local/bin/ngitool}") ||
+		!strings.Contains(up, "create_host_path: false") || !strings.Contains(up, "security_opt") || strings.Contains(up, "cloudflare.ini:/secrets") {
+		t.Errorf("upgraded:\n%s", up)
+	}
+	if _, ok := UpgradeSecretsMount(up); ok {
+		t.Error("an upgraded file is left alone")
+	}
+	dir := t.TempDir()
+	if err := EnsureBinEnv(dir, "/usr/local/bin/ngitool"); err != nil || ReadEnv(dir)["NGITOOL_BIN"] != "/usr/local/bin/ngitool" {
+		t.Error("NGITOOL_BIN in .env", err)
+	}
+	h, in := Layout{Dir: dir}.DNSCopy("cf-main", ".ini")
+	if in != "/secrets/dns/cf-main.ini" || h != filepath.Join(dir, "secrets", "dns", "cf-main.ini") {
+		t.Error(h, in)
+	}
+}

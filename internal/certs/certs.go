@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -285,6 +286,34 @@ func samePublic(a, b crypto.PublicKey) bool {
 type Files struct {
 	Cert, Key     string // host paths
 	CertIn, KeyIn string // nginx paths
+}
+
+// nameRE is what a certificate name may be: it becomes a directory under
+// the certificate store and part of the ssl_certificate paths nginx reads.
+var nameRE = regexp.MustCompile(`^[a-z0-9*_][a-z0-9.*_-]{0,252}$`)
+
+// ValidName refuses certificate names that could escape the certificate
+// directory ("../../etc") or break out of an nginx directive
+// ("x;include /etc/shadow").
+func ValidName(name string) error {
+	if !nameRE.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("certificate name %q: use lowercase letters, digits, '.', '-', '_' and '*' only, at most 253 characters, no '..'", name)
+	}
+	return nil
+}
+
+// SafePath refuses a certificate path that nginx would not read as one
+// argument: whitespace, quotes, ';', braces, '#' or control characters.
+func SafePath(p string) error {
+	if p == "" {
+		return errors.New("empty certificate path")
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(" \t;{}\"'#`$\\", r) {
+			return fmt.Errorf("certificate path %q holds %q, which nginx would not read as part of a path", p, r)
+		}
+	}
+	return nil
 }
 
 // FilesIn is the layout every kind shares: <dir>/<name>/fullchain.pem and

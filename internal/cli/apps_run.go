@@ -18,6 +18,7 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
 	"github.com/amirhosseinbanaei/NgiTool/internal/render"
+	"github.com/amirhosseinbanaei/NgiTool/internal/state"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 )
 
@@ -32,6 +33,7 @@ type actFlags struct {
 	noFollow, timestamps, verbose                        bool
 	tail                                                 int
 	since                                                string
+	prune                                                string // rebuild: after --no-cache
 }
 
 func (f *actFlags) opts(act compose.Action) compose.Opts {
@@ -125,6 +127,11 @@ func appActionCmd(e *env, act compose.Action) *cobra.Command {
 		fl.IntVar(&f.tail, "tail", 100, "lines of history to show first")
 		fl.StringVar(&f.since, "since", "", "only lines newer than this, e.g. 10m or 2026-10-01T12:00:00")
 	}
+	if act.ID == compose.Rebuild {
+		fl.StringVar(&f.prune, "prune", "", "after --no-cache: dangling (build cache nothing uses), all (every project's) or off; default: config.json pruneAfterNoCache, else dangling")
+		syn += " [--prune MODE]"
+		c.Annotations[annSynopsis] = syn
+	}
 	if act.ID != compose.PS && act.ID != compose.Logs {
 		fl.BoolVar(&f.verbose, "verbose", false, "raw compose output instead of the condensed per-service view")
 	}
@@ -205,6 +212,11 @@ func (e *env) runAction(cmd *cobra.Command, act compose.Action, args []string, f
 
 	// Options: a checklist with one line each, ticked from the flags.
 	o := f.opts(act)
+	if act.ID == compose.Rebuild {
+		if o.Prune, err = e.pruneMode(f.prune); err != nil {
+			return err
+		}
+	}
 	if tty && len(act.Options) > 0 {
 		var opts []ui.Option
 		var pre []string
@@ -224,7 +236,7 @@ func (e *env) runAction(cmd *cobra.Command, act compose.Action, args []string, f
 		if err != nil {
 			return err
 		}
-		o = compose.Opts{Tail: o.Tail, Since: o.Since}
+		o = compose.Opts{Tail: o.Tail, Since: o.Since, Prune: o.Prune}
 		for _, k := range picked {
 			o.Set(k)
 		}
@@ -261,7 +273,7 @@ func (e *env) runAction(cmd *cobra.Command, act compose.Action, args []string, f
 		}
 	}
 	steps := compose.Steps(act.ID, o, services)
-	printWillRun(b, p, steps)
+	e.printWillRun(b, p, steps)
 
 	switch {
 	case act.ID == compose.Logs:
@@ -326,13 +338,37 @@ func serviceHint(s compose.Service, a compose.App) string {
 }
 
 // printWillRun is the "Will run:" block: every command exactly as run.
-func printWillRun(b compose.Bin, p compose.Project, steps [][]string) {
+func (e *env) printWillRun(b compose.Bin, p compose.Project, steps [][]string) {
 	ui.Plain(ui.Bold("Will run:"))
 	for _, s := range steps {
 		ui.Plain("  " + ui.Key(compose.CommandLine(b, p, s)))
 	}
-	if p.Override != "" {
-		ui.Hint("the last -f is NgiTool's override: it keeps the attached services on their nginx network (DOCK-07)")
+	for _, f := range p.Files {
+		if compose.IsOverrideFile(f, e.paths.Overrides) {
+			ui.Hint(f + " is an old override file; ngitool app inline moves its lines into the project's compose file (DOCK-07)")
+		}
+	}
+}
+
+// pruneMode is the builder prune after a --no-cache rebuild: the flag,
+// else config.json pruneAfterNoCache, else dangling — never all by
+// default: that also wipes other projects' build caches on a shared server.
+func (e *env) pruneMode(flag string) (string, error) {
+	if flag != "" {
+		if !contains(compose.PruneModes, flag) {
+			return "", &UsageError{Msg: "--prune is " + strings.Join(compose.PruneModes, ", ")}
+		}
+		return flag, nil
+	}
+	cfg, _ := state.LoadConfig(e.paths)
+	switch m := cfg.PruneAfterNoCache; {
+	case m == "":
+		return compose.PruneDangling, nil
+	case contains(compose.PruneModes, m):
+		return m, nil
+	default:
+		ui.Warning("config.json pruneAfterNoCache is " + strconv.Quote(m) + ", not one of " + strings.Join(compose.PruneModes, ", ") + ": using dangling")
+		return compose.PruneDangling, nil
 	}
 }
 
@@ -353,6 +389,10 @@ func (e *env) runSteps(ctx context.Context, b compose.Bin, a compose.App, action
 	p := a.Compose()
 	var failed error
 	for _, s := range steps {
+		if compose.IsDockerStep(s) {
+			e.runPrune(ctx, s)
+			continue
+		}
 		ui.Plain(ui.Accent(ui.SymPointer) + " " + ui.Muted(strings.Join(s, " ")))
 		w := newPrefixWriter(a.Project, verbose)
 		res := appRunner.Run(ctx, b.Name, compose.Argv(b, p, s), execx.Opts{Dir: p.Dir, Scrub: execx.ComposeScrub, Out: w})
@@ -373,6 +413,23 @@ func (e *env) runSteps(ctx context.Context, b compose.Bin, a compose.App, action
 	return e.appSummary(ctx, b, a, services, false)
 }
 
+// runPrune runs the builder prune after a --no-cache build and reports the
+// space reclaimed. A failure (an old Docker without the builder command,
+// no permission) is a warning: the rebuild itself went through.
+func (e *env) runPrune(ctx context.Context, step []string) {
+	ui.Plain(ui.Accent(ui.SymPointer) + " " + ui.Muted("docker "+strings.Join(step, " ")))
+	res := appRunner.Run(ctx, "docker", step, execx.Opts{Timeout: 10 * time.Minute})
+	if res.Code != 0 {
+		ui.Warning("docker " + strings.Join(step, " ") + " failed — the build cache stays: " + firstLine(execx.Tail(res, 2)))
+		return
+	}
+	if got := compose.Reclaimed(res.Stdout + "\n" + res.Stderr); got != "" {
+		ui.Done("Build cache pruned: " + got + " reclaimed")
+	} else {
+		ui.Done("Build cache pruned " + ui.Muted("(docker did not say how much)"))
+	}
+}
+
 // appSummary is the table after an action (and app ps): container, state,
 // health, on the proxy network, routes to it, and a probe of each route
 // through its instance.
@@ -390,7 +447,8 @@ func (e *env) appSummary(ctx context.Context, b compose.Bin, a compose.App, serv
 	if cur := st.App(a.Name); cur != nil {
 		a = *cur
 	}
-	routes := st.RoutesToApp(a, "")
+	owners := ctrOwners(ctrs)
+	routes := st.RoutesToAppVia(a, "", owners)
 	probes := map[string]apply.Probe{}
 	instNets := map[string][]string{}
 	if len(routes) > 0 {
@@ -432,7 +490,7 @@ func (e *env) appSummary(ctx context.Context, b compose.Bin, a compose.App, serv
 		case "unhealthy":
 			health = ui.Err(c.Health)
 		}
-		ids := st.RoutesToApp(a, c.Service)
+		ids := st.RoutesToAppVia(a, c.Service, owners)
 		onNet := ui.Muted("–")
 		if at, ok := a.Attached[c.Service]; ok {
 			onNet = yesNo(contains(c.Networks, at.Network))

@@ -5,23 +5,47 @@ on:
     tags:
       - "v*"
 
+# Read-only by default: only the job that publishes gets write access, and
+# it runs nothing but GoReleaser after the checks passed in their own job.
 permissions:
-  contents: write
+  contents: read
 
+# Actions are pinned to major tags. TODO: pin each to a full commit SHA
+# (tag comment beside it) so a moved tag cannot change what builds releases.
 jobs:
-  goreleaser:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # the changelog needs the history
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: "1.27.x"
+          check-latest: true
 
       - name: make check
         run: make check
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  goreleaser:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the changelog needs the history
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.x"
+          check-latest: true
 
       - uses: goreleaser/goreleaser-action@v6
         with:

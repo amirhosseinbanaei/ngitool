@@ -80,9 +80,9 @@ func runUpdate(ctx context.Context, e *env, f *updateFlags) error {
 	if err != nil {
 		return err
 	}
-	pre := f.prerelease || cfg.Channel == "prerelease"
 	client := update.NewClient(60 * time.Second)
 	current := version.Version
+	pre := f.prerelease || update.WantsPrereleases(cfg.Channel == "prerelease", current)
 
 	var wantTag string
 	if f.version != "" {

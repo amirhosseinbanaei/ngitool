@@ -24,6 +24,12 @@ func sandbox(t *testing.T) (*env, *bytes.Buffer) {
 	t.Setenv(paths.EnvRoot, filepath.Join(dir, "root"))
 	t.Setenv(paths.EnvPrefix, filepath.Join(dir, "prefix"))
 	t.Setenv(EnvNoCheck, "1")
+	// Tests never reach a real DNS provider: no ambient token, and every
+	// driver points at a closed port unless a test starts a fake.
+	t.Setenv("CLOUDFLARE_API_TOKEN", "")
+	for _, k := range []string{"NGITOOL_DNS_CLOUDFLARE_URL", "NGITOOL_DNS_DIGITALOCEAN_URL", "NGITOOL_DNS_HETZNER_URL"} {
+		t.Setenv(k, "http://127.0.0.1:9")
+	}
 	var buf bytes.Buffer
 	prevOut, prevErr := ui.Out, ui.Errw
 	ui.Out, ui.Errw = &buf, &buf
@@ -229,9 +235,46 @@ func TestUninstallRemovesOnlyWhatItLists(t *testing.T) {
 
 func TestSafeToPurge(t *testing.T) {
 	t.Setenv(paths.EnvRoot, "")
-	for d, want := range map[string]bool{"/etc/ngitool": true, "/var/lib/ngitool": true, "/": false, "/etc": false, "relative/ngitool": false, "/home/user": false} {
+	for d, want := range map[string]bool{"/var/lib/ngitool-nope": false, "/": false, "/etc": false, "relative/ngitool": false, "/home/user": false, "/opt/x/ngitool": false} {
 		if safeToPurge(d) != want {
 			t.Errorf("safeToPurge(%q) = %v", d, !want)
 		}
+	}
+	// The fixed directories qualify when they are missing or NgiTool's.
+	if _, err := os.Stat("/etc/ngitool"); os.IsNotExist(err) && !safeToPurge("/etc/ngitool") {
+		t.Error("missing /etc/ngitool refused")
+	}
+}
+
+func TestSafeToPurgeNeverTakesSystemDirsThroughNGITOOL_ROOT(t *testing.T) {
+	for _, root := range []string{"/", "/var", "/usr", "/home", "/var/lib", "/usr/local"} {
+		t.Setenv(paths.EnvRoot, root)
+		for _, sub := range []string{"etc", "lib", "cache"} {
+			if d := filepath.Join(root, sub); safeToPurge(d) {
+				t.Errorf("NGITOOL_ROOT=%s: %s judged safe", root, d)
+			}
+		}
+	}
+	root := t.TempDir()
+	t.Setenv(paths.EnvRoot, root)
+	lib := filepath.Join(root, "lib")
+	if err := os.MkdirAll(filepath.Join(lib, "backups"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !safeToPurge(lib) {
+		t.Error("<root>/lib with backups/ refused")
+	}
+	if safeToPurge(filepath.Join(lib, "backups")) || safeToPurge(filepath.Join(root, "other")) {
+		t.Error("only exactly <root>/{etc,lib,cache} may be purged")
+	}
+	cache := filepath.Join(root, "cache")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "unrelated.db"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if safeToPurge(cache) {
+		t.Error("a cache dir holding only unrelated files judged safe")
 	}
 }

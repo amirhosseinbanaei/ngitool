@@ -49,7 +49,7 @@ func updateCheckCmd(e *env) *cobra.Command {
 }
 
 // skipNotice lists commands after which no notice is printed.
-var skipNotice = map[string]bool{"update": true, "uninstall": true, "completion": true, hiddenCheck: true, "__complete": true, "help": true}
+var skipNotice = map[string]bool{"update": true, "uninstall": true, "completion": true, hiddenCheck: true, "__complete": true, "help": true, "acme-hook": true}
 
 // afterCommand prints the notice from the cache and starts a refresh when
 // the cache is stale.
@@ -105,7 +105,7 @@ func refreshCheck(ctx context.Context, e *env) {
 	rs, err := update.NewClient(checkTimeout).Releases(ctx)
 	if err != nil {
 		cache.Error = err.Error()
-	} else if r, ok := update.Latest(rs, cfg.Channel == "prerelease"); ok {
+	} else if r, ok := update.Pick(rs, cfg.Channel == "prerelease", version.Version); ok {
 		cache.Latest = r.Tag
 	}
 	_ = writeCheck(e.paths, cache)

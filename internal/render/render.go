@@ -142,6 +142,11 @@ func anyTLS(rs []model.Route) bool {
 }
 
 func (r *renderer) add(p, id, name string, data any) error {
+	for _, f := range r.out.Files {
+		if f.Path == p {
+			return fmt.Errorf("render: %s and %s would both be written to %s — one would silently replace the other", f.ID, id, p)
+		}
+	}
 	var b bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&b, name, data); err != nil {
 		return fmt.Errorf("render %s: %w", p, err)
@@ -285,7 +290,12 @@ func (r *renderer) host(host string, routes []model.Route) error {
 		}
 	}
 	l := r.f.Layout
-	locDir := path.Join(l.Locations, host)
+	attached := whole == nil && r.attached(host)
+	locDir := path.Join(l.Locations, HostDir(host))
+	if attached {
+		// The existing edge site includes locations/<host>/ by its own name.
+		locDir = path.Join(l.Locations, host)
+	}
 	for _, rt := range paths {
 		data, err := r.location(rt)
 		if err != nil {
@@ -295,7 +305,7 @@ func (r *renderer) host(host string, routes []model.Route) error {
 			return err
 		}
 	}
-	if whole == nil && r.attached(host) {
+	if attached {
 		return nil
 	}
 	r.out.Dirs = append(r.out.Dirs, locDir)

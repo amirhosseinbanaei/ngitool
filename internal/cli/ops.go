@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
@@ -30,24 +31,66 @@ func (e *env) adoptedInstance(cmd *cobra.Command, args []string) (*discover.Repo
 	return rep, st, in, err
 }
 
+// diffJSON is `diff --json`: the counts apply would report, whether the
+// instance is up to date, the notes, and the plain unified diff.
+type diffJSON struct {
+	Instance string   `json:"instance"`
+	Changed  int      `json:"changed"`
+	Added    int      `json:"added"`
+	Removed  int      `json:"removed"`
+	UpToDate bool     `json:"upToDate"`
+	Edited   bool     `json:"editedByHand"` // managed files whose body no longer matches their hash (APPLY-05)
+	Notes    []string `json:"notes"`
+	Diff     string   `json:"diff"`
+}
+
 func diffCmd(e *env) *cobra.Command {
 	var onDrift string
+	var asJSON bool
 	c := &cobra.Command{
 		Use: "diff [instance]", Short: "what apply would change, and any hand edits", Args: maxArgs(1),
 		Long:        "Renders the instance from state and prints a coloured diff against its files, with hand-edited managed\nfiles shown separately (APPLY-05). Changes nothing (APPLY-08).",
-		Annotations: map[string]string{annGroup: "apply", annSynopsis: "diff [instance]"},
+		Annotations: map[string]string{annGroup: "apply", annSynopsis: "diff [instance] [--json]"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rep, st, in, err := e.adoptedInstance(cmd, args)
 			if err != nil {
 				return err
 			}
-			_, err = apply.Run(cmd.Context(), newDeps(e, in), apply.Change{Report: rep, Instance: in, Before: st, Next: st, Summary: "diff"},
-				apply.Opts{DryRun: true, OnDrift: onDrift})
-			return err
+			run := func() (*apply.Result, error) {
+				return apply.Run(cmd.Context(), newDeps(e, in), apply.Change{Report: rep, Instance: in, Before: st, Next: st, Summary: "diff"},
+					apply.Opts{DryRun: true, OnDrift: onDrift})
+			}
+			if !asJSON {
+				_, err = run()
+				return err
+			}
+			// The transaction prints its diff; capture it (colour is off
+			// under --json) and hand it back as one field.
+			var buf bytes.Buffer
+			prev := ui.Out
+			ui.Out = &buf
+			res, err := run()
+			ui.Out = prev
+			if err != nil {
+				return err
+			}
+			out := diffJSON{Instance: in.ID, Notes: []string{}, Diff: strings.TrimSpace(buf.String())}
+			if res != nil {
+				out.Changed, out.Added, out.Removed, out.UpToDate = res.Changed, res.Added, res.Removed, res.NoChange
+				for _, n := range res.Notes {
+					out.Notes = append(out.Notes, problemText(n))
+				}
+			}
+			out.Edited = strings.Contains(out.Diff, "Edited by hand")
+			if out.UpToDate {
+				out.Diff = ""
+			}
+			return printJSON(out)
 		},
 	}
 	c.Flags().StringVar(&onDrift, "on-drift", "", "unused by diff; accepted for symmetry")
 	_ = c.Flags().MarkHidden("on-drift")
+	c.Flags().BoolVar(&asJSON, "json", false, "machine-readable output")
 	return c
 }
 

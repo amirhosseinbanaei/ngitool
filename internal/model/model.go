@@ -8,6 +8,8 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"sort"
@@ -44,9 +46,8 @@ const (
 // Methods is every method, in the order the wizard shows them.
 var Methods = []string{RoundRobin, LeastConn, IPHash, Hash, RandomTwo, Random}
 
-// DefaultMethod for a new pool of two or more members (open decision,
-// recorded in AGENTS.md): least_conn degrades better than round robin when
-// request times are uneven.
+// DefaultMethod for a new pool of two or more members: least_conn degrades
+// better than round robin when request times are uneven.
 const DefaultMethod = LeastConn
 
 // HTTP modes for port 80 (RP-17).
@@ -355,14 +356,68 @@ type Zone struct {
 	Name string `json:"name"`
 }
 
-// Domain is a zone NgiTool keeps DNS records in, with its default
-// certificate (the legacy edge.json "domains").
+// Domain is a zone NgiTool keeps DNS records in: the DNS account that
+// owns it, and its zone certificates (prompt 6). Cert is the legacy
+// edge.json default certificate, kept as it was migrated.
 type Domain struct {
 	Name     string `json:"name"`
 	Instance string `json:"instance,omitempty"`
 	Zone     *Zone  `json:"zone,omitempty"`
 	Cert     string `json:"cert,omitempty"`
-	Added    string `json:"added,omitempty"`
+	// Account is the DNS account (DNSAccount.Name) that owns the zone:
+	// set by domain add/edit, or cached when one account's FindZone
+	// answered (schema 5).
+	Account string `json:"account,omitempty"`
+	// Certs are the zone certificates by trust: names in State.Certs,
+	// covering the apex and *.apex (and *.sub for deeper hosts).
+	Certs ZoneCerts `json:"certs,omitzero"`
+	Added string    `json:"added,omitempty"`
+}
+
+// ZoneCerts are a zone's certificates: origin is trusted only by
+// Cloudflare's proxy (Origin CA), public by browsers (Let's Encrypt or an
+// imported one).
+type ZoneCerts struct {
+	Origin string `json:"origin,omitempty"`
+	Public string `json:"public,omitempty"`
+}
+
+// Trusts of a zone certificate.
+const (
+	TrustOrigin = "origin"
+	TrustPublic = "public"
+)
+
+// Of is the certificate name for trust.
+func (z ZoneCerts) Of(trust string) string {
+	if trust == TrustOrigin {
+		return z.Origin
+	}
+	return z.Public
+}
+
+// Set names the certificate for trust.
+func (z *ZoneCerts) Set(trust, name string) {
+	if trust == TrustOrigin {
+		z.Origin = name
+	} else {
+		z.Public = name
+	}
+}
+
+// DNSAccount is a named account of a DNS provider (internal/dns). Its
+// token lives in Secret (a 0600 file under /etc/ngitool/dns/, or an edge
+// stack's secrets/cloudflare.ini adopted in place), never in state.json.
+type DNSAccount struct {
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Label string `json:"label,omitempty"`
+	// Secret is the path of the file holding the token.
+	Secret string `json:"secret"`
+	// DefaultProxied: new Cloudflare records are proxied unless the route
+	// says otherwise.
+	DefaultProxied bool   `json:"defaultProxied,omitempty"`
+	Added          string `json:"added,omitempty"`
 }
 
 // Edge is an edge stack NgiTool runs: its directory and compose project.
@@ -387,6 +442,45 @@ type State struct {
 	Certs     []Cert        `json:"certs"`
 	Domains   []Domain      `json:"domains"`
 	Edges     []Edge        `json:"edges"`
+	// DNSAccounts are the named DNS provider accounts (schema 5).
+	DNSAccounts []DNSAccount `json:"dnsAccounts"`
+}
+
+// DNSAccount returns the account named name, or nil.
+func (s *State) DNSAccount(name string) *DNSAccount {
+	for i := range s.DNSAccounts {
+		if s.DNSAccounts[i].Name == name {
+			return &s.DNSAccounts[i]
+		}
+	}
+	return nil
+}
+
+// DomainsOf are the names of the domains account owns, sorted.
+func (s *State) DomainsOf(account string) []string {
+	var out []string
+	for _, d := range s.Domains {
+		if d.Account == account {
+			out = append(out, d.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ZoneCertOf reports whether cert name is a zone certificate of some
+// domain, and of which.
+func (s *State) ZoneCertOf(name string) (domain, trust string) {
+	for _, d := range s.Domains {
+		switch name {
+		case "":
+		case d.Certs.Origin:
+			return d.Name, TrustOrigin
+		case d.Certs.Public:
+			return d.Name, TrustPublic
+		}
+	}
+	return "", ""
 }
 
 // Cert returns the certificate named name on instance, or nil.
@@ -608,6 +702,7 @@ func (s *State) Clone() *State {
 	c := &State{Schema: s.Schema}
 	c.Instances = append([]Adopted{}, s.Instances...)
 	c.Edges = append([]Edge(nil), s.Edges...)
+	c.DNSAccounts = append([]DNSAccount(nil), s.DNSAccounts...)
 	for _, ct := range s.Certs {
 		ct.Names = append([]string(nil), ct.Names...)
 		c.Certs = append(c.Certs, ct)
@@ -710,11 +805,29 @@ func (s *State) PoolName(host, path string) string {
 	if base == "" {
 		base = "pool"
 	}
+	// Pool names are at most 48 characters (LB-13): a long host and path
+	// keep 39 of them plus a short hash of the whole, leaving room for _N.
+	if len(base) > 44 {
+		sum := sha256.Sum256([]byte(base))
+		base = strings.TrimRight(base[:39], "_") + "_" + hex.EncodeToString(sum[:3])
+	}
 	name := base
-	for n := 2; s.Pool(name) != nil; n++ {
+	for n := 2; s.Pool(name) != nil || s.upstreamTaken(name); n++ {
 		name = fmt.Sprintf("%s_%d", base, n)
 	}
 	return name
+}
+
+// upstreamTaken: a pool whose upstream name (- and _ are the same there)
+// is already used, e.g. shop-web when shop_web is asked for (LB-13).
+func (s *State) upstreamTaken(name string) bool {
+	up := Pool{Name: name}.Upstream()
+	for _, p := range s.Pools {
+		if p.Upstream() == up {
+			return true
+		}
+	}
+	return false
 }
 
 // Now is the timestamp format stored in state.

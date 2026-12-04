@@ -13,7 +13,6 @@ import (
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/apply"
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
-	"github.com/amirhosseinbanaei/NgiTool/internal/cloudflare"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
@@ -25,12 +24,12 @@ func routeCmd(e *env) *cobra.Command {
 	c := &cobra.Command{
 		Use:         "route",
 		Short:       "send a host or path to containers, services or ports",
-		Long:        "add      the wizard: instance, hostname, targets, method, certificate, http mode\nls       every route, grouped by instance and host\nrm       remove a route (shows what goes with it first)\nenable   put a disabled route back\ndisable  stop serving a route but keep it in state\nedit     re-run the wizard with the route's answers filled in",
+		Long:        "add      the wizard: instance, hostname, targets, method, certificate, http mode\nls       every route, grouped by instance and host\ncheck    probe every route now; exit 1 on 502/503/504\nrm      remove a route (shows what goes with it first)\nenable   put a disabled route back\ndisable  stop serving a route but keep it in state\nedit     re-run the wizard with the route's answers filled in",
 		Annotations: map[string]string{annGroup: "routes", annSynopsis: "route add|ls|edit|rm|…"},
 		Args:        noArgs,
 		RunE:        func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	c.AddCommand(routeAddCmd(e, false), routeLsCmd(e), routeRmCmd(e), routeToggleCmd(e, true), routeToggleCmd(e, false), routeAddCmd(e, true))
+	c.AddCommand(routeAddCmd(e, false), routeLsCmd(e), routeCheckCmd(e), routeRmCmd(e), routeToggleCmd(e, true), routeToggleCmd(e, false), routeAddCmd(e, true))
 	return c
 }
 
@@ -44,7 +43,7 @@ type routeOpts struct {
 	consistent, httpOnly, www, noWWW, noWebsocket, noBuffering      bool
 	strip, noStrip, upstreamVerify, connect, advanced               bool
 	keepalive                                                       int
-	dns                                                             string
+	dns, account                                                    string
 	issue                                                           certAddOpts // --issue and its flags
 }
 
@@ -60,7 +59,8 @@ func routeAddCmd(e *env, edit bool) *cobra.Command {
 		Long: "On a terminal every flag left out is asked: the instance (the front door by default), the hostname,\n" +
 			"a checklist of targets (containers, compose services, host ports), the method for two or more,\n" +
 			"a certificate already on the instance, and the http mode. Off a terminal the hostname and --to are needed.\n\n" +
-			"Targets: container:NAME:PORT · service:PROJECT/SERVICE:PORT · port:PORT · HOST:PORT · https://HOST · unix:/path,\n" +
+			"Targets: app:APP/SERVICE:PORT · service:PROJECT/SERVICE:PORT · container:NAME:PORT · port:PORT · HOST:PORT ·\n" +
+			"https://HOST · unix:/path · static:FOLDER,\n" +
 			"each optionally followed by ,weight=N ,backup ,down ,max_fails=N ,fail_timeout=T ,max_conns=N.",
 		Example: "ngitool route add api.example.com --to container:api:3000\n" +
 			"ngitool route add shop.example.com --to service:shop/web:3000 --to service:shop/web2:3000 --method least_conn\n" +
@@ -87,13 +87,14 @@ func routeAddCmd(e *env, edit bool) *cobra.Command {
 	fl.StringVar(&o.errorPage, "error-page", "", "page shown when every member is down (LB-11)")
 	fl.StringVar(&o.cert, "cert", "", "a certificate already on the instance, by name or path")
 	fl.StringVar(&o.issue.kind, "issue", "", "issue a new certificate: letsencrypt, origin, custom or self-signed")
-	fl.StringVar(&o.issue.challenge, "challenge", "", "--issue letsencrypt: http (HTTP-01) or dns (DNS-01 through Cloudflare)")
+	fl.StringVar(&o.issue.challenge, "challenge", "", "--issue letsencrypt: http (HTTP-01) or dns (DNS-01 through the zone's DNS account)")
 	fl.BoolVar(&o.issue.wildcard, "wildcard", false, "--issue: also *.<host>")
 	fl.StringVar(&o.issue.certFile, "cert-file", "", "--issue custom: the full chain PEM")
 	fl.StringVar(&o.issue.keyFile, "key-file", "", "--issue custom: the private key PEM")
 	fl.BoolVar(&o.issue.staging, "staging", false, "--issue letsencrypt: the staging CA")
 	fl.BoolVar(&o.issue.force, "force-preflight", false, "--issue letsencrypt: ask Let's Encrypt although the HTTP-01 preflight failed")
-	fl.StringVar(&o.dns, "dns", "", "Cloudflare DNS for the host: proxied, dns-only or skip (needs the edge stack's token)")
+	fl.StringVar(&o.dns, "dns", "", "DNS record for the host: proxied, dns-only or skip (through the zone's DNS account)")
+	fl.StringVar(&o.account, "account", "", "the DNS account that owns the host's zone (when more than one sees it, CERT-09)")
 	fl.BoolVar(&o.httpOnly, "http-only", false, "no certificate: serve plain HTTP")
 	fl.StringVar(&o.http, "http", "", "port 80 with a certificate: redirect (default) or serve (RP-17)")
 	fl.BoolVar(&o.www, "www", false, "also serve www.<host> (RP-01)")
@@ -120,16 +121,20 @@ func routeAddCmd(e *env, edit bool) *cobra.Command {
 
 // draft is everything the wizard collected.
 type draft struct {
-	route           model.Route
-	pool            model.Pool
-	issued          *model.Cert // a certificate issued by this wizard run
-	home            *certHome
-	dnsZone         *model.Zone // the DNS step's zone, token and IP
-	dnsToken, dnsIP string
-	dnsDone         bool
-	reuse           bool   // pool already exists (--pool)
-	oldID           string // edit: the route being replaced
-	oldPool         string
+	route     model.Route
+	pool      model.Pool
+	issued    *model.Cert // a certificate issued by this wizard run
+	home      *certHome
+	dnsZone   *model.Zone // the DNS step's zone, account and IP
+	dnsAcct   *dnsAcct
+	dnsIP     string
+	dnsDone   bool
+	owner     *dnsAcct // the account that owns the host's zone, when one does
+	ownerZone *model.Zone
+	zone      *zoneCertResult // the zone certificate the route uses (CERT-06)
+	reuse     bool            // pool already exists (--pool)
+	oldID     string          // edit: the route being replaced
+	oldPool   string
 }
 
 func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit bool) error {
@@ -233,7 +238,9 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 		summary = "route edit " + d.route.ID
 	}
 	_, err = e.change(ctx, rep, in, o.txFlags, summary, []string{d.route.ID}, func(next *model.State) error {
-		if d.issued != nil {
+		if d.zone != nil {
+			recordZoneCert(next, d.zone, d.owner, d.ownerZone)
+		} else if d.issued != nil {
 			next.RemoveCert(d.issued.Instance, d.issued.Name)
 			next.Certs = append(next.Certs, *d.issued)
 		}
@@ -543,6 +550,15 @@ func (e *env) wizardTLS(cmd *cobra.Command, o *routeOpts, st *model.State, in *d
 		r.TLS = &found.TLS
 	case cmd.Name() == "edit" && !ui.CanPrompt():
 	default:
+		if cmd.Name() != "edit" {
+			ok, err := e.zoneCertForRoute(cmd.Context(), o, st, in, d)
+			if err != nil {
+				return err
+			}
+			if ok {
+				break
+			}
+		}
 		cover := covering(cands, names)
 		switch {
 		case len(cover) == 1 && !ui.CanPrompt():
@@ -592,7 +608,7 @@ func (e *env) wizardTLS(cmd *cobra.Command, o *routeOpts, st *model.State, in *d
 		}
 	}
 	// RP-01: an apex host can serve www too.
-	if r.Path == "" && strings.Count(r.Host, ".") == 1 && !fl.Changed("www") && !fl.Changed("no-www") && ui.CanPrompt() && d.issued == nil &&
+	if r.Path == "" && strings.Count(r.Host, ".") == 1 && !fl.Changed("www") && !fl.Changed("no-www") && ui.CanPrompt() && (d.issued == nil || d.zone != nil) &&
 		(r.TLS == nil || model.Covers(r.TLS.Names, "www."+r.Host)) {
 		yes, err := ui.Confirm("Also serve www."+r.Host+"?", "both names on one server (RP-01)", r.WWW)
 		if err != nil {
@@ -668,6 +684,7 @@ func (e *env) newCertForRoute(cmd *cobra.Command, o *routeOpts, st *model.State,
 	if d.route.Path != "" {
 		names = []string{d.route.Host}
 	}
+	o.issue.account = o.account
 	rq, err := e.certRequest(ctx, st, h, names, d.route.DNS, &o.issue)
 	if err != nil {
 		return err
@@ -693,23 +710,29 @@ func (e *env) newCertForRoute(cmd *cobra.Command, o *routeOpts, st *model.State,
 	return nil
 }
 
-// wizardDNS is the Cloudflare step: only when the instance's edge stack
-// has a token, only for whole-host routes. proxied, dns-only or skip.
+// serverIP is the public IP DNS records point at: the instance's edge
+// stack's SERVER_IP, else any edge stack's (one server, one address).
+func serverIP(st *model.State, in *discover.Instance) string {
+	if ed := edgeStackFor(st, in); ed != nil {
+		if ip := edge.ReadEnv(ed.Dir)["SERVER_IP"]; ip != "" {
+			return ip
+		}
+	}
+	for _, ed := range st.Edges {
+		if ip := edge.ReadEnv(ed.Dir)["SERVER_IP"]; ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+// wizardDNS is the DNS step, for whole-host routes whose zone a DNS
+// account sees: proxied (providers with a proxy), DNS only, or skip. A
+// manual account prints the record to create.
 func (e *env) wizardDNS(cmd *cobra.Command, o *routeOpts, st *model.State, in *discover.Instance, d *draft) error {
 	ctx := cmd.Context()
 	r := &d.route
 	if r.Path != "" {
-		return nil
-	}
-	ed := edgeStackFor(st, in)
-	token := ""
-	if ed != nil {
-		token = edge.ReadToken(ed.Dir)
-	}
-	if token == "" {
-		if o.dns != "" && o.dns != model.DNSSkip {
-			return &UsageError{Msg: "--dns needs the edge stack's Cloudflare token (ngitool edge init)"}
-		}
 		return nil
 	}
 	mode := o.dns
@@ -718,63 +741,96 @@ func (e *env) wizardDNS(cmd *cobra.Command, o *routeOpts, st *model.State, in *d
 	default:
 		return &UsageError{Msg: "--dns is proxied, dns-only or skip"}
 	}
-	ip := edge.ReadEnv(ed.Dir)["SERVER_IP"]
-	zone := zoneFor(ctx, st, r.Host, token)
+	acct, zone, err := e.zoneOwner(ctx, st, r.Host, o.account)
+	if err != nil {
+		return err
+	}
+	d.owner, d.ownerZone = acct, zone
+	if acct == nil {
+		if mode != "" && mode != model.DNSSkip {
+			return &UsageError{Msg: "--dns " + mode + ": no DNS account sees the zone of " + r.Host + " (ngitool dns account add)"}
+		}
+		return nil
+	}
+	caps := acct.caps()
+	ip := serverIP(st, in)
 	if mode == "" {
 		switch {
 		case !ui.CanPrompt():
 			mode = firstNonEmpty(r.DNS, model.DNSSkip)
-		case zone == nil:
-			ui.Warning(r.Host + " is not in this Cloudflare account — DNS records are not set (add the record yourself)")
-			mode = model.DNSSkip
 		case ip == "":
-			ui.Warning("SERVER_IP is not set in " + edge.Layout{Dir: ed.Dir}.Env() + " — add the DNS record for " + r.Host + " yourself (or run ngitool edge init)")
+			ui.Warning("SERVER_IP is not set in the edge stack's .env — add the DNS record for " + r.Host + " yourself (or run ngitool edge init)")
 			mode = model.DNSSkip
 		default:
-			v, err := ui.Select(ui.SelectOpts{Title: "DNS for " + r.Host, Note: "an A record → " + ip + " in zone " + zone.Name, Default: firstNonEmpty(r.DNS, model.DNSProxied), Options: []ui.Option{
-				{Value: model.DNSProxied, Label: "Proxied (orange cloud)", Hint: "Cloudflare in front: caching, DDoS protection, hides this server's IP"},
-				{Value: model.DNSOnly, Label: "DNS only", Hint: "visitors connect straight to this server"},
-				{Value: model.DNSSkip, Label: "Leave DNS alone", Hint: "you manage the record yourself"},
-			}})
+			def := model.DNSOnly
+			if caps.Proxy && acct.DefaultProxied {
+				def = model.DNSProxied
+			}
+			var opts []ui.Option
+			if caps.Proxy {
+				opts = append(opts, ui.Option{Value: model.DNSProxied, Label: "Proxied (orange cloud)", Hint: "Cloudflare in front: caching, DDoS protection, hides this server's IP"})
+			}
+			switch {
+			case caps.Records:
+				opts = append(opts, ui.Option{Value: model.DNSOnly, Label: "DNS only", Hint: "visitors connect straight to this server"})
+			default:
+				opts = append(opts, ui.Option{Value: model.DNSOnly, Label: "Show the record to create", Hint: acct.label() + " has no DNS API: you make it at your DNS host"})
+			}
+			opts = append(opts, ui.Option{Value: model.DNSSkip, Label: "Leave DNS alone", Hint: "you manage the record yourself"})
+			v, err := ui.Select(ui.SelectOpts{Title: "DNS for " + r.Host, Note: "an A record → " + ip + " in zone " + zone.Name + " (account " + acct.label() + ")",
+				Default: firstNonEmpty(r.DNS, def), Options: opts})
 			if err != nil {
 				return err
 			}
 			mode = v
 		}
 	}
+	if mode == model.DNSProxied && !caps.Proxy {
+		return &UsageError{Msg: "--dns proxied: " + acct.label() + " (" + acct.Kind + ") has no proxy — use --dns dns-only"}
+	}
 	if mode != model.DNSSkip && (zone == nil || ip == "") {
-		return errors.New("--dns " + mode + ": " + r.Host + " needs a Cloudflare zone in this account and SERVER_IP in .env")
+		return errors.New("--dns " + mode + ": " + r.Host + " needs SERVER_IP in the edge stack's .env")
 	}
 	r.DNS = mode
 	if mode != model.DNSSkip {
-		d.dnsZone, d.dnsToken, d.dnsIP = zone, token, ip
+		d.dnsZone, d.dnsAcct, d.dnsIP = zone, acct, ip
 	}
-	if domain := certs.DomainOf(r.Host, st.DomainNames()); domain != "" {
-		if note := certs.WildcardDepthNote(r.Host, st.DomainNames()); note != "" {
-			ui.Warning(note)
-		}
+	if note := certs.WildcardDepthNote(r.Host, st.DomainNames()); note != "" && certs.DomainOf(r.Host, st.DomainNames()) != "" {
+		ui.Warning(note)
 	}
 	return nil
 }
 
-// applyDNS points the route's host (and www) at SERVER_IP.
+// applyDNS points the route's host (and www) at SERVER_IP through the
+// zone's account; a manual account prints the records instead.
 func (e *env) applyDNS(ctx context.Context, d *draft, in *discover.Instance) {
-	if d.dnsZone == nil || d.dnsDone {
+	if d.dnsZone == nil || d.dnsAcct == nil || d.dnsDone {
 		return
 	}
-	cf := cloudflare.New(d.dnsToken)
+	d.dnsDone = true
+	p, err := d.dnsAcct.provider()
+	if err != nil {
+		ui.Warning("DNS not changed: " + err.Error())
+		return
+	}
+	if !d.dnsAcct.caps().Records {
+		for _, h := range d.route.Names() {
+			_, err := p.UpsertA(ctx, *d.dnsZone, h, d.dnsIP, false)
+			printByHand(err)
+		}
+		return
+	}
 	for _, h := range d.route.Names() {
 		_ = ui.Task("DNS "+h+" → "+d.dnsIP+" ("+d.route.DNS+")", func(t *ui.TaskCtl) error {
-			res, err := cf.UpsertA(ctx, d.dnsZone.ID, h, d.dnsIP, d.route.DNS == model.DNSProxied)
+			res, err := p.UpsertA(ctx, *d.dnsZone, h, d.dnsIP, d.route.DNS == model.DNSProxied)
 			if err != nil {
 				ui.Warning("DNS not changed: " + err.Error())
 				return nil
 			}
-			t.Update("DNS " + h + " → " + d.dnsIP + " (" + d.route.DNS + ") " + ui.Muted(res))
+			t.Update("DNS " + h + " → " + d.dnsIP + " (" + d.route.DNS + ") " + ui.Muted(res+" · "+d.dnsAcct.label()))
 			return nil
 		})
 	}
-	d.dnsDone = true
 }
 
 func certHint(c certCand) string {
@@ -904,10 +960,11 @@ func wizardOptions(cmd *cobra.Command, o *routeOpts, d *draft) error {
 }
 
 // offerConnect is RP-05: a container that shares no network with the
-// instance joins it. A service of a linked app joins through the app's
-// override (permanent, survives recreates — cli/src/flows.mjs
-// attachService); anything else can be connected now with docker network
-// connect, which lasts until the container is recreated.
+// instance joins it. A service of a linked app joins through marked lines
+// in its compose file (permanent, survives recreates and plain docker
+// compose up — cli/src/flows.mjs attachService); anything else can be
+// connected now with docker network connect, which lasts until the
+// container is recreated.
 func (e *env) offerConnect(ctx context.Context, rep *discover.Report, in *discover.Instance, p *model.Pool, yes bool) error {
 	tmp := &model.State{Pools: []model.Pool{*p}}
 	tmp.Pools[0].Instance = in.ID
@@ -963,17 +1020,17 @@ func (e *env) offerConnect(ctx context.Context, rep *discover.Report, in *discov
 	return nil
 }
 
-// attachMember joins an app's service to the instance's network through
-// the override, then points the pool's members of it at the alias.
+// attachMember joins an app's service to the instance's network (marked
+// lines in its compose file), then points the pool's members at the alias.
 func (e *env) attachMember(ctx context.Context, rep *discover.Report, app, project, service, network string, p *model.Pool, yes bool) error {
 	how, now := "", -1
 	if !ui.CanPrompt() {
 		if !yes {
 			ui.Warning(project + "/" + service + " is not on " + network + " — nginx cannot reach it until it is " + ui.Muted("(RP-05)"))
-			ui.Hint(ui.SymArrow + " pass --connect to attach it through the app's override, or: ngitool app attach " + app + " " + service)
+			ui.Hint(ui.SymArrow + " pass --connect to add it to the network in the app's compose file, or: ngitool app attach " + app + " " + service)
 			return nil
 		}
-		how, now = "override", 1
+		how, now = "edit", 1
 	}
 	at, recreated, err := e.attachService(ctx, app, service, network, how, now, false)
 	if err != nil {
@@ -1084,6 +1141,7 @@ type routeJSON struct {
 	Method   string        `json:"method"`
 	Members  []string      `json:"members"`
 	Health   *apply.Probe  `json:"health,omitempty"`
+	Stale    bool          `json:"stale,omitempty"` // health is older than 24 h
 	Options  model.Options `json:"options"`
 }
 
@@ -1117,6 +1175,7 @@ func routeLsCmd(e *env) *cobra.Command {
 					}
 					if pr, ok := h.Routes[r.ID]; ok {
 						j.Health = &pr
+						j.Stale = staleProbe(pr, time.Now())
 					}
 					out = append(out, j)
 				}
@@ -1143,9 +1202,10 @@ func routeLsCmd(e *env) *cobra.Command {
 				}
 			}
 			ui.Plain("")
-			ui.Plain("  " + ui.Muted(ui.OK(ui.SymDot)+" reached its upstream  "+ui.Err(ui.SymErr)+" 502/503/504  "+ui.SymRing+" not probed yet"))
+			ui.Plain("  " + ui.Muted(ui.OK(ui.SymDot)+" reached its upstream  "+ui.Err(ui.SymErr)+" 502/503/504 or unreachable  "+ui.SymRing+" not probed yet · probes older than 24 h are stale: ngitool route check"))
 			if len(st.Apps) > 0 {
-				// DOCK-07: an app behind these routes started without its override.
+				// An app behind these routes is off its network, or its network
+				// lines are gone from the compose file (DOCK-07).
 				if ctrs, err := appContainers(cmd.Context()); err == nil {
 					var views []appJSON
 					for _, a := range st.Apps {
@@ -1195,8 +1255,8 @@ func routeTree(st *model.State, h *apply.Health, instance string) ui.Node {
 			if !r.Enabled {
 				label = ui.Muted(ui.SymRing + " " + p + "  → " + model.Describe(st.Pool(r.Pool)))
 				hint = "disabled"
-			} else if pr, ok := h.Routes[r.ID]; ok && pr.Status > 0 {
-				hint = strconv.Itoa(pr.Status) + " · " + pr.At.Local().Format("Jan 2 15:04")
+			} else if pr, ok := h.Routes[r.ID]; ok && pr.Skipped == "" && (pr.Status > 0 || pr.Err != "") {
+				hint = probeHint(pr, time.Now())
 			}
 			hn.Children = append(hn.Children, ui.Node{Label: label, Hint: hint})
 		}
@@ -1210,10 +1270,27 @@ func healthDot(h *apply.Health, r model.Route) string {
 	switch {
 	case !ok || pr.Skipped != "":
 		return ui.Muted(ui.SymRing)
-	case pr.Reached:
+	case pr.Reached && pr.Err == "":
+		if staleProbe(pr, time.Now()) {
+			return ui.Muted(ui.SymDot) // true then, unknown now
+		}
 		return ui.OK(ui.SymDot)
 	}
 	return ui.Err(ui.SymErr) // not a dot: plain output must tell them apart
+}
+
+// probeHint is the hint next to a route in `route ls`: status (or the
+// error), when, and "stale" once the probe is older than StaleAfter.
+func probeHint(pr apply.Probe, now time.Time) string {
+	what := strconv.Itoa(pr.Status)
+	if pr.Status == 0 {
+		what = shortErr(pr.Err)
+	}
+	hint := what + " · " + pr.At.Local().Format("Jan 2 15:04")
+	if staleProbe(pr, now) {
+		hint += " · stale (ngitool route check)"
+	}
+	return hint
 }
 
 // ---- route rm / enable / disable ------------------------------------------
@@ -1306,12 +1383,19 @@ func cascadePlan(st *model.State, routes []string, keepPools bool) cascade {
 	return rm
 }
 
+// apply runs on the state re-loaded under the lock. The plan was made from
+// state read before the lock, so a pool is only removed when no route in
+// the fresh state still uses it: another run may have attached a route
+// (even a disabled one) to it meanwhile, and removing the pool would leave
+// that route pointing at nothing.
 func (rm cascade) apply(next *model.State) {
 	for _, id := range rm.routes {
 		next.RemoveRoute(id)
 	}
 	for _, p := range rm.pools {
-		next.RemovePool(p)
+		if len(next.RoutesOf(p)) == 0 {
+			next.RemovePool(p)
+		}
 	}
 }
 

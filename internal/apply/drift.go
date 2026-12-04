@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/render"
@@ -24,10 +25,15 @@ func (t *tx) drift(files []string, disk Disk, want *built) (*built, error) {
 	}
 	ui.Heading("Edited by hand", "managed files whose body no longer matches their hash (APPLY-05)")
 	canAdopt := true
+	why := ""
 	for _, p := range files {
 		ui.Plain(indentDiff(ui.Diff(ui.UnifiedDiff(p+" (as NgiTool wrote it)", p+" (on disk)", wrote.files[p], disk[p]))))
 		if t.owner(render.Parse(disk[p]).ID) == nil {
 			canAdopt = false
+			why = "the entry file and the shared snippet cannot be adopted"
+		} else if err := adoptable(render.Parse(wrote.files[p]).Body, render.Parse(disk[p]).Body); err != nil {
+			canAdopt = false
+			why = p + ": " + err.Error()
 		}
 	}
 	if t.o.DryRun {
@@ -47,7 +53,8 @@ func (t *tx) drift(files []string, disk Disk, want *built) (*built, error) {
 		return want, nil
 	case DriftAdopt:
 		if !canAdopt {
-			ui.Fail("the entry file and the shared snippet cannot be adopted — overwrite or abort")
+			ui.Fail(why + " — overwrite or abort")
+			ui.Hint("to keep a hand edit like this, put it in a file of your own without the NgiTool marker (e.g. locations/<host>/custom.conf): NgiTool never rewrites those")
 			return nil, ErrAborted
 		}
 		for _, p := range files {
@@ -136,6 +143,79 @@ func lineDiff(a, b string) ([]scoped, []string) {
 		}
 	}
 	return added, removed
+}
+
+// repeatable directives may appear more than once in one block, so an
+// added one next to a rendered one is a real addition, not a change.
+var repeatable = map[string]bool{
+	"add_header": true, "proxy_set_header": true, "grpc_set_header": true, "proxy_hide_header": true,
+	"proxy_pass_header": true, "include": true, "allow": true, "deny": true, "set": true, "server": true,
+	"error_page": true, "sub_filter": true, "more_set_headers": true, "more_clear_headers": true,
+	"listen": true, "server_name": true, "rewrite": true,
+}
+
+// adoptable says why a hand edit cannot be kept as extra directives, or
+// nil when it can (APPLY-05). Extras are flat lines placed in the route's
+// location or server (or the pool's upstream), so a hand-added block
+// (location /health { … }) would lose its scope and change every request,
+// and a changed directive (proxy_read_timeout 120s → 600s) would be added
+// next to the rendered one and make nginx -t refuse a duplicate.
+func adoptable(wrote, disk string) error {
+	added, removed := lineDiff(wrote, disk)
+	for _, l := range strings.Split(disk, "\n") {
+		s := strings.TrimSpace(l)
+		if s == "" || strings.HasPrefix(s, "#") || !strings.ContainsAny(s, "{}") {
+			continue
+		}
+		if !containsLine(wrote, s) {
+			return fmt.Errorf("the edit adds or changes a block (%s) — blocks cannot be kept as extra directives", s)
+		}
+	}
+	names := map[int]map[string]bool{}
+	depth := 0
+	for _, l := range strings.Split(wrote, "\n") {
+		s := strings.TrimSpace(l)
+		at := depth
+		depth += strings.Count(s, "{") - strings.Count(s, "}")
+		if s == "" || strings.HasPrefix(s, "#") || strings.ContainsAny(s, "{}") {
+			continue
+		}
+		if names[at] == nil {
+			names[at] = map[string]bool{}
+		}
+		names[at][directive(s)] = true
+	}
+	gone := map[string]bool{}
+	for _, r := range removed {
+		gone[directive(r)] = true
+	}
+	for _, a := range added {
+		d := directive(a.text)
+		if repeatable[d] {
+			continue
+		}
+		if gone[d] || names[a.depth][d] {
+			return fmt.Errorf("the edit changes %s, which NgiTool renders itself — set it with a route or pool option instead", d)
+		}
+	}
+	return nil
+}
+
+func directive(line string) string {
+	f := strings.Fields(strings.TrimSuffix(strings.TrimSpace(line), ";"))
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
+}
+
+func containsLine(body, line string) bool {
+	for _, l := range strings.Split(body, "\n") {
+		if strings.TrimSpace(l) == line {
+			return true
+		}
+	}
+	return false
 }
 
 func trimAll(xs []string) []string {

@@ -49,9 +49,9 @@ var Actions = []Action{
 		Undo:    "no way back to the old containers; recreate again after changing the files back",
 		Options: []string{"no-deps"}},
 	{ID: Rebuild, Label: "Rebuild", Hint: "build, then up -d — after code or Dockerfile changes", Services: true,
-		What:    "docker compose build, then up -d: builds new images from the build contexts and replaces the containers that use them. BuildKit secrets and args are passed by compose itself; NgiTool adds nothing.",
-		Affects: "services with a build: section; the build can take minutes and uses disk for the new image layers",
-		Undo:    "the old image stays on disk untagged until pruned; there is no one-step undo",
+		What:    "docker compose build, then up -d: builds new images from the build contexts and replaces the containers that use them. BuildKit secrets and args are passed by compose itself. With --no-cache, docker builder prune -f follows the build (config.json pruneAfterNoCache, or --prune dangling|all|off).",
+		Affects: "services with a build: section; the build can take minutes and uses disk for the new image layers; the prune frees build cache nothing uses (all: every project's build cache)",
+		Undo:    "the old image stays on disk untagged until pruned; there is no one-step undo; pruned build cache is rebuilt by the next build",
 		Options: []string{"no-cache", "pull-base", "no-deps"}},
 	{ID: Pull, Label: "Pull", Hint: "pull newer images, then up -d", Services: true,
 		What:    "docker compose pull, then up -d: downloads newer images for image-only services and recreates the containers whose image changed.",
@@ -115,6 +115,50 @@ type Opts struct {
 	NoFollow, Timestamps               bool
 	Tail                               int    // logs; 0 = 100
 	Since                              string // logs, e.g. 10m
+	// Prune is what a --no-cache rebuild prunes afterwards: PruneDangling,
+	// PruneAll, or PruneOff / "" (nothing).
+	Prune string
+}
+
+// Builder cache pruning after a --no-cache build (config.json
+// pruneAfterNoCache, rebuild --prune).
+const (
+	PruneDangling = "dangling" // build cache nothing uses (the default)
+	PruneAll      = "all"      // every project's build cache on the server
+	PruneOff      = "off"
+)
+
+// PruneModes are the accepted values, default first.
+var PruneModes = []string{PruneDangling, PruneAll, PruneOff}
+
+// PruneStep is the docker command a prune mode runs, nil for off.
+func PruneStep(mode string) []string {
+	switch mode {
+	case PruneDangling:
+		return []string{"builder", "prune", "-f"}
+	case PruneAll:
+		return []string{"builder", "prune", "-a", "-f"}
+	}
+	return nil
+}
+
+// IsDockerStep reports whether a step is a plain docker command (the
+// builder prune) rather than a compose one: "builder" is not a compose
+// subcommand.
+func IsDockerStep(step []string) bool { return len(step) > 0 && step[0] == "builder" }
+
+// Reclaimed is the size a builder prune reports: "Total reclaimed space:
+// 1.2GB" (the classic builder) or "Total:  1.2GB" (buildx), "" if neither.
+func Reclaimed(out string) string {
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		for _, p := range []string{"Total reclaimed space:", "Total:"} {
+			if v, ok := strings.CutPrefix(l, p); ok {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return ""
 }
 
 // Set turns an option on by its key in Options.
@@ -185,6 +229,9 @@ func Steps(action string, o Opts, services []string) [][]string {
 		if o.NoDeps {
 			u = append(u, "--no-deps")
 		}
+		if pr := PruneStep(o.Prune); o.NoCache && pr != nil {
+			return [][]string{svc(b), pr, svc(u)} // right after the build
+		}
 		return [][]string{svc(b), svc(u)}
 	case Pull:
 		return [][]string{svc([]string{"pull"}), svc([]string{"up", "-d"})}
@@ -222,12 +269,26 @@ func Steps(action string, o Opts, services []string) [][]string {
 	return nil
 }
 
-// Argv is the full argument list of one step for bin.
-func Argv(b Bin, p Project, step []string) []string { return b.Argv(append(p.Args(), step...)) }
+// Argv is the full argument list of one step for bin; a docker step is
+// run by docker itself, without the project's arguments.
+func Argv(b Bin, p Project, step []string) []string {
+	if IsDockerStep(step) {
+		return append([]string{}, step...)
+	}
+	return b.Argv(append(p.Args(), step...))
+}
+
+// Prog is the program that runs a step: docker for a docker step.
+func Prog(b Bin, step []string) string {
+	if IsDockerStep(step) {
+		return "docker"
+	}
+	return b.Name
+}
 
 // CommandLine is the step as a person would type it, quoted where needed.
 func CommandLine(b Bin, p Project, step []string) string {
-	parts := []string{b.Name}
+	parts := []string{Prog(b, step)}
 	for _, a := range Argv(b, p, step) {
 		parts = append(parts, shellQuote(a))
 	}

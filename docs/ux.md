@@ -6,8 +6,9 @@ styling text by hand in the command.
 
 ## 1. One theme, semantic roles
 
-Colours exist only in `internal/ui/theme.go`, as seven roles with adaptive
-light/dark values:
+Colours exist only in `internal/ui/theme.go`, as seven roles with
+light/dark values (the background is asked once, only when colour is on),
+plus the dashboard's palettes in `internal/ui/palette.go` (section 13):
 
 | Role | Used for |
 |---|---|
@@ -20,7 +21,7 @@ light/dark values:
 | `Danger` | irreversible actions (bold) |
 
 Commands call `ui.Accent(s)`, `ui.Muted(s)` and so on. A raw escape code or
-lipgloss colour outside `theme.go` is a bug. Cursor control (hiding the
+lipgloss colour outside `theme.go` and `palette.go` is a bug. Cursor control (hiding the
 cursor, redrawing a spinner line) also lives only in `internal/ui`.
 
 ## 2. Plain output is the same output
@@ -63,8 +64,8 @@ stderr), `Hint` (muted, indented).
 
 ## 5. Prompts
 
-All prompts are huh fields wrapped in one bubbletea model (`runField`) that
-gives them the same behaviour:
+All prompts are huh v2 fields wrapped in one Bubble Tea v2 model
+(`runField`) that gives them the same behaviour:
 
 - **Collapse.** A finished prompt leaves exactly one line:
   `✔ question › answer`.
@@ -177,10 +178,28 @@ is a Plan block plus a Tree.
   lines carry the service name in a rotating role colour (`ui.Series`)
   and `│`; the summary table follows.
 - **Network chip** of an app: `OK` ✔ ok · `Err` ✖ detached / missing ·
-  `Warn` ○ stopped · `Muted` ○ not attached. A detached app always gets the
-  one-line why and `→ fix: ngitool app fix <app>`.
+  `Warn` ! lines missing · `Warn` ○ stopped · `Muted` ○ not attached. A
+  detached app, or one whose lines are missing, always gets the one-line why
+  and `→ fix: ngitool app fix <app>`.
+- **In-place compose edits** (attach, detach, fix, inline, externalize,
+  unlink): a heading `Edit <file>` with what the change does, the unified
+  diff (`ui.Diff`, indented), then the confirm — `--yes` skips it, off a
+  terminal it fails naming `--yes` (section 6); unlink and externalize show
+  the file in their plan and ask once. `--dry-run` (inline) prints every diff
+  and "dry run — not written". Afterwards `✔ Edited <file>  backup <path>`
+  and one muted line with the plain compose command that now keeps the
+  service on its network, and "commit the change in the project". A refused
+  edit (anchors, merge keys, flow style) prints "Paste this into <file>
+  yourself" with the snippet in `Accent`, and fails naming why.
+- **Every line NgiTool writes into a compose file** ends with `# ngitool`
+  (`# ngitool: edge network` or `# ngitool: externalized config` on key lines,
+  `# ngitool: was "<line>"` on a list item turned into a map entry). Nothing
+  else in the file changes.
+- **The builder prune** after a `--no-cache` rebuild is one more line in
+  "Will run:" (`docker builder prune -f`), streamed like a step, then
+  `✔ Build cache pruned: <size> reclaimed`; a failure is a `Warning`.
 
-## 12. Edge stack, certificates, migration
+## 12. Edge stack, certificates, DNS, migration
 
 - **Days left** (`ui.DaysLeft`): `Err` under 14 days or expired ("expired
   2d ago"), `Warn` under 30, `OK` otherwise; over two years it reads "15
@@ -188,12 +207,36 @@ is a Plan block plus a Tree.
   instead.
 - **Access logs** (`edge logs`): the status code alone is coloured — 5xx
   `Err`, 4xx `Warn`, 3xx `Accent`, 2xx `OK`; with a host only its lines.
-- **Secrets**: the Cloudflare token is asked with a masked input, verified
-  before it is kept, and never echoed, logged or put in JSON output; off a
-  terminal it comes from `--token-file` or `$CLOUDFLARE_API_TOKEN`.
+- **Secrets**: a DNS account's token is asked with a masked input,
+  verified with its provider before it is kept, and never echoed, logged or
+  put in JSON output (`dns account ls --json` names the file, not its
+  content); off a terminal it comes from `--token-file`, or
+  `$CLOUDFLARE_API_TOKEN` for a Cloudflare account.
+- **DNS accounts** are named (`cf-main`, `do`), listed with kind, label,
+  domains and where the token comes from; an unsaved one (an edge stack's
+  cloudflare.ini, `$CLOUDFLARE_API_TOKEN`) shows as `(not saved)` with the
+  command that keeps it. `edge init` offers saved Cloudflare accounts in a
+  select before it asks for a token.
+- **Which account owns a zone** is asked only when two accounts see it
+  (CERT-09), once, and remembered; off a terminal the error names the
+  accounts and `--account`.
+- **Zone certificates**: route add says in one collapsed line which
+  certificate it took — `✔ Certificate › example.com-zone-origin (zone
+  certificate of example.com, origin)` — and asks only before issuing or
+  reissuing one (a Plan block: name, kind, names, DNS account, files).
+  `cert consolidate` prints the plan as a table (ZONE, TRUST, CERTIFICATE,
+  ROUTES), the routes that keep their certificate and why, and the
+  certificates left unused; `--dry-run` ends there.
+- **Manual DNS** (no API): the record to make is printed as one `Key`
+  line — `create A app.example.org "203.0.113.10" (TTL 300)`.
 - **Kinds that cannot be used** stay in the certificate select, disabled
-  with the reason (no token, not a Cloudflare zone, DNS-only host, no
-  certbot on the host), so the user learns what would enable them.
+  with the reason (no DNS account sees the zone, the account has no DNS API,
+  not a Cloudflare account, DNS-only host, no certbot on the host), so the
+  user learns what would enable them.
+- **doctor** lists its DNS & certificates checks under their own
+  sub-heading: accounts (token and missing permissions), zone owners, routes
+  not on their zone's certificate, expiry within 21 days, stacks on the old
+  certbot mount (EDGE-07).
 - **Removal** shows the cascade as a Plan block, then an Explain panel when
   more than the target goes; what becomes unused is a checklist with
   certificates pre-ticked, and what stays is named afterwards with the
@@ -202,3 +245,64 @@ is a Plan block plus a Tree.
   NOTE), the dry run as a Plan block, each difference as where / now / then
   / why, warnings, blockers with their fix, and ends with exactly one line:
   `✔ safe to migrate` or `✖ N blockers`.
+
+## 13. The dashboard
+
+`ngitool` with no arguments on a terminal, and `ngitool tui`, open the
+full-screen dashboard (`internal/tui`, Bubble Tea v2). Off a terminal
+`ngitool` prints the help; `ngitool tui` refuses. `TERM=dumb` gets the
+classic menu (`ngitool menu`).
+
+- **One theme system.** Three palettes — `ngitool` (the CLI's accent blue),
+  `teal`, `violet` — each with a dark and a light variant, in
+  `internal/ui/palette.go` next to `theme.go` (no hex value anywhere else).
+  Status roles (`OK`, `Warn`, `Err`, `Key`, `Danger`) are the CLI's own
+  colours in every palette, so a state reads the same in each. Text and
+  Muted are 4.5:1 or more on the background and on Surface; borders,
+  status and accent 3:1 (TestContrast). Surface (the selected row, modals)
+  is drawn only after the terminal reported its background.
+- **Plain parity.** Without colour (NO_COLOR, `--no-color`, TERM=dumb) the
+  screen is the same: hierarchy from bold, faint and reverse, meaning from
+  the symbols. ASCII mode (TERM=dumb, `NGITOOL_ASCII=1`) swaps every symbol
+  and border for ASCII.
+- **Layout by width.** Under 60 columns one panel at a time (Enter opens
+  the detail full-screen); 60–99 the detail below the list; 100 and wider
+  the list (45 %) left, the detail right. Under 16 rows the header and the
+  command bar are one line each. No "too small" screen: every line is cut
+  and padded to the width, at every size from 40×12 up (TestEveryWidth).
+- **Components.** Rounded panels with the title in the top edge and a
+  position (`3/12`) in the bottom one; the focused panel's border in Accent.
+  A header with the live counts and the freshness (`↻ 2s ago`, or the
+  spinner and what runs); a tab row `1 Overview 2 Routes …` whose number is
+  `Err` when the section has an error; list rows of a symbol, a name, a
+  muted middle and a right-aligned state; a detail grid of muted labels and
+  values with `Problems` (edge-case ID, `→ fix`) at the end.
+- **Symbols** are the CLI's: health `●` up · `✖` down · `◍` stale · `○` not
+  checked · `–` disabled; the app chip of section 11; `✔ ! ✖` for checks;
+  instance kinds `◆ ⌂ ◫ ▣`.
+- **The command bar.** `/` or `:` opens it on a command with a popup of up
+  to 8 matches (prefix first, then fuzzy); Tab completes, Enter runs, Esc
+  leaves; an error stays under the bar. Any other printable key that is not
+  a shortcut opens it as a live filter of the current list.
+- **Modals** are centred, Accent-bordered: help (`?`), the destructive
+  confirm — `[ No ]` focused by default, `y` or `→` + Enter to go on — and
+  the rebuild choice (`--no-cache` or not, No by default).
+- **Motion.** The spinner (100 ms) only while a route check or doctor runs;
+  a 3 s pulse on a row whose health turns bad, with a 4 s toast (a rounded
+  mini-panel at 100+ columns, else the right end of the footer). The
+  animation tick runs only while something moves. No pulses without colour
+  or with `NGITOOL_REDUCED_MOTION=1`.
+- **Actions are commands.** Every action launches `ngitool <args>` with the
+  terminal handed over (`tea.Exec`): the child clears the screen, prints
+  `$ ngitool <args>`, runs its own prompts, and ends with `✔`/`✖ exit N` and
+  "press any key to return to the dashboard". The dashboard then refreshes.
+  Destructive ones (`x`: route rm, app unlink, pool rm, cert rm, dns account
+  rm, instance release) open the confirm modal first. Ctrl-C inside a
+  launched command stops only that command.
+- **Read-only.** Without root the header says `read-only · actions need
+  root`, the footer says `read-only`, and every action that would change
+  something answers with a toast naming why (`actions need root: run sudo
+  ngitool`); reading (logs, doctor, theme, copy) still works.
+- **Empty state.** With nothing managed yet, Overview and Routes show the
+  logo (a front door fanning out to three upstreams, box-drawing or ASCII,
+  dropped under 12 rows) and "No routes yet" with the next keys.

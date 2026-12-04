@@ -174,8 +174,40 @@ func Parse(content string) Parsed {
 	return p
 }
 
-// Slug turns a path into a file name: /api/v1 → api-v1.
-func Slug(p string) string { return strings.ReplaceAll(strings.TrimPrefix(p, "/"), "/", "-") }
+// Slug turns a path into a file name: /api/v1 → api-v1. A path that has a
+// "-" of its own gets "@" and a short hash of the path appended, because
+// /api/v1 and /api-v1 would otherwise share one file and one route would
+// silently replace the other. "@" never appears in a route path, so a
+// hashed slug cannot equal a plain one. Paths without "-" keep the file
+// name earlier versions gave them; a renamed file is a managed file the
+// render no longer lists, so the transaction removes the old one.
+func Slug(p string) string {
+	s := strings.ReplaceAll(strings.TrimPrefix(p, "/"), "/", "-")
+	if strings.Contains(strings.TrimPrefix(p, "/"), "-") {
+		s += "@" + shortHash(p)
+	}
+	return s
+}
+
+// HostDir is the directory name of a host under locations/. Exact hosts
+// keep their name. The server includes locations/<dir>/*.conf, and nginx
+// expands glob characters in the directory part too, so a wildcard
+// (*.example.com) would also pull in locations/api.example.com/; it
+// becomes _wildcard_.example.com. A regex name becomes _regex_<hash>.
+func HostDir(host string) string {
+	switch {
+	case strings.HasPrefix(host, "~"):
+		return "_regex_" + shortHash(host)
+	case strings.HasPrefix(host, "*."):
+		return "_wildcard_" + strings.TrimPrefix(host, "*")
+	}
+	return host
+}
+
+func shortHash(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:4])
+}
 
 func firstNonEmpty(s ...string) string {
 	for _, x := range s {

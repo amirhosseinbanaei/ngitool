@@ -10,9 +10,11 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/amirhosseinbanaei/NgiTool/internal/apply"
 	"github.com/amirhosseinbanaei/NgiTool/internal/compose"
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
 	"github.com/amirhosseinbanaei/NgiTool/internal/paths"
@@ -39,6 +41,9 @@ type env struct {
 	memo    scanMemo         // one scan shared by everything in this run
 	fixed   *discover.Report // tests: every scan returns this
 	bin     *compose.Bin     // docker compose, found once per run
+	dnsMemo *dnsMemo         // edge stack tokens already offered as accounts
+	// dnsReadOnly: a dry run — accounts are not adopted, zones not cached.
+	dnsReadOnly bool
 }
 
 // ExitError ends the run with Code; Msg is printed unless empty.
@@ -74,6 +79,12 @@ func Main(args []string) int {
 			if holdInterrupt.Load() {
 				continue // `app logs` follows: Ctrl-C stops the child and the menu comes back
 			}
+			if apply.Interrupt() {
+				// A transaction is between its snapshot and its end: let it
+				// restore the snapshot (or finish saving) before exiting.
+				fmt.Fprintln(os.Stderr, ui.Muted("Interrupted — putting the previous nginx config back first…"))
+				apply.WaitIdle()
+			}
 			ui.RestoreTerminal()
 			fmt.Fprintln(os.Stderr, ui.Muted("Interrupted."))
 			os.Exit(ExitInterrupted)
@@ -106,10 +117,14 @@ func newRoot(e *env) *cobra.Command {
 			}
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !ui.CanPrompt() {
+			switch {
+			case !ui.CanPrompt():
 				return cmd.Help()
+			case os.Getenv("TERM") == "dumb":
+				// A terminal that cannot place the cursor gets the line-by-line menu.
+				return runMenu(e)
 			}
-			return runMenu(e)
+			return e.runTUI(2*time.Second, "")
 		},
 	}
 	e.root = root
@@ -135,11 +150,14 @@ func newRoot(e *env) *cobra.Command {
 // commands is every command, in help order within each group. Later
 // prompts add theirs here and their group to menu.go.
 var commands = []func(*env) *cobra.Command{
+	tuiCmd,
+	menuCmd,
 	scanCmd,
 	instancesCmd,
 	inspectCmd,
 	instanceCmd,
 	routeCmd,
+	statusCmd,
 	rmCmd,
 	resetCmd,
 	poolCmd,
@@ -149,6 +167,7 @@ var commands = []func(*env) *cobra.Command{
 	certCmd,
 	certbotCmd,
 	domainCmd,
+	dnsCmd,
 	diffCmd,
 	applyCmd,
 	rollbackCmd,

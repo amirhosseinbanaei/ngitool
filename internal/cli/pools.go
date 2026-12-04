@@ -828,12 +828,21 @@ func checkCmd(e *env) *cobra.Command {
 					h.Members[p.Name+" "+m.Label()] = apply.MemberHealth{OK: mc.OK, Status: mc.Status, Took: mc.Took, Err: mc.Err, At: time.Now()}
 				}
 			}
+			pruneHealth(h, st)
 			h.Save(e.paths.Cache)
 			if asJSON {
 				if results == nil {
 					results = []memberCheck{}
 				}
-				return printJSON(results)
+				if err := printJSON(results); err != nil {
+					return err
+				}
+				for _, r := range results {
+					if !r.OK {
+						return &ExitError{Code: ExitFail} // monitors read the exit code
+					}
+				}
+				return nil
 			}
 			rows := [][]string{}
 			var failing []memberCheck
@@ -850,6 +859,7 @@ func checkCmd(e *env) *cobra.Command {
 			if len(failing) == 0 || !markDown {
 				if len(failing) > 0 {
 					ui.Hint("drain them: ngitool pool check --mark-down, or ngitool pool drain <pool> <member>")
+					return &ExitError{Code: ExitFail, Msg: fmt.Sprintf("%d %s down", len(failing), either(len(failing), "member", "members"))}
 				}
 				return nil
 			}
@@ -888,6 +898,10 @@ func checkCmd(e *env) *cobra.Command {
 	f.add(c)
 	return c
 }
+
+// memberCheckNetwork is the --network of pool check's curl container: the
+// instance container's own namespace.
+func memberCheckNetwork(container string) string { return "container:" + container }
 
 // curlImage is pulled once for pool check; offline, docker exec + wget in
 // the instance (alpine images have it) is used instead.
@@ -938,20 +952,14 @@ func (e *env) checkMember(ctx context.Context, rep *discover.Report, in *discove
 		mc.Status, mc.OK = res.StatusCode, true
 		return mc
 	}
-	network := ""
-	if c := rep.Container(in.Container); c != nil && len(c.Networks) > 0 {
-		network = c.Networks[0]
-		for _, n := range c.Networks {
-			if n != "bridge" {
-				network = n
-				break
-			}
-		}
-	}
+	// curl joins the instance's own network namespace, so it resolves and
+	// reaches exactly what nginx does — every network the instance is on,
+	// with its aliases — not just the first non-bridge one.
+	network := memberCheckNetwork(in.Container)
 	run := newScanEnv(e).Run
 	start := time.Now()
 	res := run.Run(ctx, "docker", []string{"run", "--rm", "--network", network, curlImage, "-sk", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--max-time", "5", url}, execx.Opts{Timeout: 60 * time.Second})
-	mc.Took, mc.Via = time.Since(start), "curl on "+network
+	mc.Took, mc.Via = time.Since(start), "curl in "+in.Container+"'s network"
 	if res.Code == 125 || res.Code == 127 {
 		// The image could not be pulled (offline): ask the instance itself.
 		start = time.Now()

@@ -11,8 +11,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/amirhosseinbanaei/NgiTool/internal/certs"
-	"github.com/amirhosseinbanaei/NgiTool/internal/cloudflare"
 	"github.com/amirhosseinbanaei/NgiTool/internal/compose"
+	"github.com/amirhosseinbanaei/NgiTool/internal/dns"
 	"github.com/amirhosseinbanaei/NgiTool/internal/edge"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
@@ -449,8 +449,10 @@ func picked(p map[string]bool, prefix string) []string {
 	return out
 }
 
-// applyRemoval makes it so: stop apps, one transaction per instance, then
-// certificate files, folders, overrides, DNS records and state.
+// applyRemoval makes it so: one transaction per instance, then (only once
+// nginx accepted) stopping apps, certificate files, folders, NgiTool's
+// compose file lines,
+// DNS records and state.
 func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *model.Removal, sel map[string]bool, stackDir string) error {
 	ctx := cmd.Context()
 	if o.dryRun {
@@ -467,25 +469,6 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 		}
 		return nil
 	}
-	// Containers first: `down` needs the app's override, which goes next.
-	for _, name := range picked(sel, "down:") {
-		a := st.App(name)
-		if a == nil {
-			continue
-		}
-		b, err := e.composeBin(ctx)
-		if err != nil {
-			return err
-		}
-		p := a.Compose()
-		_ = ui.Task("Stopping "+name, func(*ui.TaskCtl) error {
-			res := appRunner.Run(ctx, b.Name, compose.Argv(b, p, []string{"down"}), p.Opts())
-			if res.Code != 0 {
-				ui.Warning(execx.Tail(res, 4))
-			}
-			return nil
-		})
-	}
 	rep := e.freshReport(ctx, true)
 	for _, id := range rm.Instances(st) {
 		in := lookupInstance(rep, id)
@@ -497,6 +480,32 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 			return nil
 		}); err != nil {
 			return err
+		}
+	}
+	// Containers only after nginx stopped routing to them: a refused
+	// transaction (or a "no" at its confirm) leaves the apps running and
+	// their routes working. `down` runs before NgiTool's lines leave the
+	// compose files below. A failed down is reported at the end, not swallowed.
+	var downFailed []string
+	for _, name := range picked(sel, "down:") {
+		a := st.App(name)
+		if a == nil {
+			continue
+		}
+		b, err := e.composeBin(ctx)
+		if err != nil {
+			return err
+		}
+		p := a.Compose()
+		if err := ui.Task("Stopping "+name, func(*ui.TaskCtl) error {
+			res := appRunner.Run(ctx, b.Name, compose.Argv(b, p, []string{"down"}), p.Opts())
+			if res.Code != 0 {
+				return errors.New(execx.Tail(res, 4))
+			}
+			return nil
+		}); err != nil {
+			downFailed = append(downFailed, name)
+			ui.Warning(name + ": docker compose down failed: " + err.Error())
 		}
 	}
 	// Files and records, only after nginx accepted the change.
@@ -530,10 +539,11 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 		}
 	}
 	for _, name := range rm.Apps {
-		if a := st.App(name); a != nil && a.Override != "" {
-			_ = os.Remove(a.Override)
+		if a := st.App(name); a != nil {
+			e.stripApp(ctx, *a)
+			e.removeOldOverride(*a)
 		}
-		ui.Done(name + " unlinked " + ui.Muted("— the project itself is untouched"))
+		ui.Done(name + " unlinked " + ui.Muted("— only NgiTool's marked lines left its compose files"))
 	}
 	if hosts := picked(sel, "dns:"); len(hosts) > 0 {
 		e.deleteDNS(ctx, st, hosts)
@@ -568,40 +578,76 @@ func (e *env) applyRemoval(cmd *cobra.Command, o *rmOpts, st *model.State, rm *m
 			return err
 		}
 		ui.Done(rm.Target.Label() + " removed")
+		if len(downFailed) > 0 {
+			return &ExitError{Code: ExitFail, Msg: "routes removed, but these apps are still running: " + strings.Join(downFailed, ", ") +
+				"\nstop them in their project directory: docker compose -p <project> down"}
+		}
 		return nil
 	})
 }
 
-// deleteDNS removes the A/AAAA records of hosts in Cloudflare.
+// deleteDNS removes the A/AAAA records of hosts through the DNS account
+// that owns each host's zone (a manual account prints what to delete).
+// A host whose A record points anywhere but this server (it moved, or
+// was never NgiTool's) keeps its records.
 func (e *env) deleteDNS(ctx context.Context, st *model.State, hosts []string) {
-	token := ""
-	for _, x := range st.Edges {
-		if token = edge.ReadToken(x.Dir); token != "" {
-			break
-		}
-	}
-	token = firstNonEmpty(token, os.Getenv("CLOUDFLARE_API_TOKEN"))
-	if token == "" {
-		ui.Warning("no Cloudflare token — delete the DNS records for " + strings.Join(hosts, ", ") + " yourself")
-		return
-	}
-	cf := cloudflare.New(token)
+	ip := serverIP(st, nil)
 	for _, h := range hosts {
-		z := zoneFor(ctx, st, strings.TrimPrefix(h, "www."), token)
-		if z == nil {
-			ui.Warning(h + ": no Cloudflare zone found — DNS record left alone")
+		a, z, err := e.zoneOwner(ctx, st, strings.TrimPrefix(h, "www."), "")
+		if err != nil {
+			ui.Warning(h + ": " + err.Error() + " — DNS record left alone")
+			continue
+		}
+		if a == nil || z == nil {
+			ui.Warning(h + ": no DNS account sees its zone — delete the DNS record yourself")
+			continue
+		}
+		p, err := a.provider()
+		if err != nil {
+			ui.Warning(err.Error())
+			continue
+		}
+		if !a.caps().Records {
+			_, err := p.DeleteRecords(ctx, *z, h)
+			printByHand(err)
+			continue
+		}
+		if why := foreignRecords(ctx, p, *z, h, ip); why != "" {
+			ui.Warning(h + ": " + why + " — DNS record left alone")
 			continue
 		}
 		_ = ui.Task("Deleting DNS record "+h, func(t *ui.TaskCtl) error {
-			n, err := cf.DeleteRecords(ctx, z.ID, h)
+			n, err := p.DeleteRecords(ctx, *z, h)
 			if err != nil {
 				ui.Warning(err.Error())
 				return nil
 			}
-			t.Update("Deleting DNS record " + h + ui.Muted(" ("+strconv.Itoa(n)+" removed)"))
+			t.Update("Deleting DNS record " + h + ui.Muted(" ("+strconv.Itoa(n)+" removed, account "+a.label()+")"))
 			return nil
 		})
 	}
+}
+
+// foreignRecords says why h's records are not this server's to delete,
+// or "" when every A record points at ip (no A record at all: nothing to
+// lose, the delete only clears AAAA).
+func foreignRecords(ctx context.Context, p dns.Provider, z model.Zone, h, ip string) string {
+	rs, err := p.Records(ctx, z, h)
+	if err != nil {
+		return err.Error()
+	}
+	for _, r := range rs {
+		if r.Type != "A" {
+			continue
+		}
+		if ip == "" {
+			return "this server's public IP is unknown (SERVER_IP in the edge stack's .env), so its A record " + r.Content + " may not be ours"
+		}
+		if r.Content != ip {
+			return "its A record points at " + r.Content + ", not this server (" + ip + ")"
+		}
+	}
+	return ""
 }
 
 // wwwStackDir is the edge stack whose www/ a removal touches.
@@ -707,65 +753,6 @@ func wwwCmd(e *env) *cobra.Command {
 		Annotations: map[string]string{annSynopsis: "rm <folder> [--purge]"},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			o.kind, o.dir = model.RmWWW, dir
-			return e.removeCmd(cmd, o, args)
-		},
-	}
-	o.add(rm)
-	c.AddCommand(ls, rm)
-	return c
-}
-
-// ── domain ──────────────────────────────────────────────────────────────────
-
-func domainCmd(e *env) *cobra.Command {
-	c := &cobra.Command{
-		Use:         "domain",
-		Short:       "Cloudflare zones NgiTool keeps DNS records in",
-		Long:        "ls  every domain with its zone and default certificate\nrm  remove a domain with its hosts (hosts of a more specific domain stay)",
-		Annotations: map[string]string{annGroup: "certs", annSynopsis: "domain ls|rm"},
-		Args:        noArgs,
-		RunE:        func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
-	var asJSON bool
-	ls := &cobra.Command{
-		Use: "ls", Short: "every domain with its zone and certificate", Args: noArgs,
-		Annotations: map[string]string{annSynopsis: "ls [--json]"},
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			st, err := model.Load(e.paths)
-			if err != nil {
-				return err
-			}
-			if asJSON {
-				return printJSON(st.Domains)
-			}
-			ui.Heading("Domains", strconv.Itoa(len(st.Domains)))
-			if len(st.Domains) == 0 {
-				ui.Hint("none — a route with a Cloudflare DNS step, or the migration, records them")
-				return nil
-			}
-			var t [][]string
-			for _, d := range st.Domains {
-				zone := ui.Warn("not in Cloudflare")
-				if d.Zone != nil {
-					zone = ui.Muted("zone " + d.Zone.ID[:min(8, len(d.Zone.ID))] + "…")
-				}
-				apex := ui.Muted("apex not served")
-				if r := st.Route(d.Name); r != nil {
-					apex = model.Describe(st.Pool(r.Pool))
-				}
-				t = append(t, []string{ui.Bold(d.Name), ui.Muted("cert " + firstNonEmpty(d.Cert, "none")), zone, apex})
-			}
-			ui.PrintTable(t, ui.TableOpts{Indent: 2})
-			return nil
-		},
-	}
-	ls.Flags().BoolVar(&asJSON, "json", false, "print JSON")
-	o := &rmOpts{}
-	rm := &cobra.Command{
-		Use: "rm [domain]", Short: "remove a domain with its hosts, paths and (asked) certificate and DNS", Args: maxArgs(1),
-		Annotations: map[string]string{annSynopsis: "rm <domain> [--purge]"},
-		RunE: func(cmd *cobra.Command, args []string) error {
-			o.kind = model.RmDomain
 			return e.removeCmd(cmd, o, args)
 		},
 	}

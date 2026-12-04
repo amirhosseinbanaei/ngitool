@@ -1,0 +1,24 @@
+[2m+------------------------------------------------------------------------------+[m
+[2m|[m [1m<> NgiTool[m [2mv1.0.0[m                                             [2mupdated 0s ago[m [2m|[m
+[2m|[m [2mno routes yet[m                                                                [2m|[m
+[2m+------------------------------------------------------------------------------+[m
+ [7m 1 Overview [m[2m 2 Routes [m[2m 3 Apps [m[2m 4 Pools [m[2m 5 Certs [m[2m 6 DNS [m[2m 7 Edge [m[2m 8 Doctor [m      
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                     +-----+                                    
+                               ------| ngt |--+-- o                             
+                                     +-----+  +-- o                             
+                                              `-- o                             
+                                                                                
+                                 [1mNo routes yet[m                                  
+                [2ma adds a route - 3 links an app - / for commands[m                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+[2m+------------------------------------------------------------------------------+[m
+[2m|[m [2m> type / for commands - or start typing to filter[m                            [2m|[m
+[2m+------------------------------------------------------------------------------+[m
+[2mjk move - 1-8 section - enter go - c check - / commands - ? help - q quit[m       

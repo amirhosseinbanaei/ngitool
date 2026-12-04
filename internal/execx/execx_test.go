@@ -57,6 +57,16 @@ func TestEnvScrub(t *testing.T) {
 	}
 }
 
+func TestComposeScrubDropsEveryComposeVariable(t *testing.T) {
+	base := []string{"COMPOSE_PROFILES=debug", "COMPOSE_ENV_FILES=/x.env", "COMPOSE_PROJECT_NAME=edge",
+		"COMPOSE_HTTP_TIMEOUT=200", "COMPOSE_PARALLEL_LIMIT=2", "DOCKER_CONTEXT=remote", "PATH=/bin"}
+	got := strings.Join(Environ(base, []string{"COMPOSE_FILE=/mine.yaml"}, ComposeScrub), ",")
+	want := "COMPOSE_HTTP_TIMEOUT=200,COMPOSE_PARALLEL_LIMIT=2,DOCKER_CONTEXT=remote,PATH=/bin,COMPOSE_FILE=/mine.yaml"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestEnvironOverrides(t *testing.T) {
 	got := Environ([]string{"A=1", "B=2"}, []string{"A=9"}, []string{"B"})
 	if strings.Join(got, ",") != "A=9" {

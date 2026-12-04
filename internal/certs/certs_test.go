@@ -204,6 +204,13 @@ func TestCertbotArguments(t *testing.T) {
 	if s := strings.Join(args, " "); !strings.Contains(s, "--dns-cloudflare --dns-cloudflare-credentials /secrets/cloudflare.ini --dns-cloudflare-propagation-seconds 30") || !strings.HasSuffix(s, "--staging") {
 		t.Errorf("dns-01: %s", s)
 	}
+	hook := Issue{Name: "example.com-zone", Names: []string{"example.com", "*.example.com"}, Challenge: DNS01, Email: "a@example.com", Expand: true,
+		AuthHook: "/usr/local/bin/ngitool dns acme-hook auth --account do", CleanupHook: "/usr/local/bin/ngitool dns acme-hook cleanup --account do"}
+	args, _ = hook.CertbotArgs()
+	if s := strings.Join(args, "|"); !strings.Contains(s, "certonly|--manual|--preferred-challenges|dns|--manual-auth-hook|/usr/local/bin/ngitool dns acme-hook auth --account do|--manual-cleanup-hook|") ||
+		strings.Contains(s, "dns-cloudflare") || !strings.HasSuffix(s, "--keep-until-expiring|--expand") {
+		t.Errorf("dns-01 through a hook: %s", s)
+	}
 	host := Issue{Name: "x", Names: []string{"x.example.com"}, Email: "a@example.com", Authenticator: "nginx"}
 	if args, _ := host.CertbotArgs(); args[1] != "--nginx" {
 		t.Errorf("host nginx plugin: %v", args)

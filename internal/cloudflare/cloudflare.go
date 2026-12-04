@@ -16,9 +16,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -117,13 +119,23 @@ func reason(err error) string {
 	return err.Error()
 }
 
-// Verify checks that the token is active.
+// Verify checks that the token is active. User tokens are checked at
+// /user/tokens/verify; an account-owned token is refused there, so when
+// that fails a token that can still list zones is accepted.
 func (c *Client) Verify(ctx context.Context) error {
 	var r struct {
 		Status string `json:"status"`
 	}
 	if err := c.do(ctx, http.MethodGet, "/user/tokens/verify", nil, &r); err != nil {
-		return err
+		var ce *Error
+		if !errors.As(err, &ce) {
+			return err
+		}
+		var zs []Zone
+		if zerr := c.do(ctx, http.MethodGet, "/zones?per_page=1", nil, &zs); zerr != nil {
+			return err
+		}
+		return nil
 	}
 	if r.Status != "active" {
 		if r.Status == "" {
@@ -183,6 +195,75 @@ func (c *Client) Records(ctx context.Context, zoneID, name string) ([]Record, er
 	return out, nil
 }
 
+// Zones are every zone the token can see, by name.
+func (c *Client) Zones(ctx context.Context) ([]Zone, error) {
+	var all []Zone
+	for page := 1; page <= 50; page++ {
+		var zs []Zone
+		if err := c.do(ctx, http.MethodGet, "/zones?per_page=50&page="+strconv.Itoa(page), nil, &zs); err != nil {
+			return nil, err
+		}
+		all = append(all, zs...)
+		if len(zs) < 50 {
+			break
+		}
+	}
+	return all, nil
+}
+
+// TXT are the TXT records of name.
+func (c *Client) TXT(ctx context.Context, zoneID, name string) ([]Record, error) {
+	var all []Record
+	if err := c.do(ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records?type=TXT&name="+url.QueryEscape(name)+"&per_page=100", nil, &all); err != nil {
+		return nil, err
+	}
+	var out []Record
+	for _, r := range all {
+		if r.Type == "TXT" {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// AddTXT adds one TXT value to name (others stay: the apex and its
+// wildcard are validated with two values at once).
+func (c *Client) AddTXT(ctx context.Context, zoneID, name, value string) error {
+	rs, err := c.TXT(ctx, zoneID, name)
+	if err != nil {
+		return err
+	}
+	for _, r := range rs {
+		if strings.Trim(r.Content, `"`) == value {
+			return nil
+		}
+	}
+	return c.do(ctx, http.MethodPost, "/zones/"+zoneID+"/dns_records", Record{Type: "TXT", Name: name, Content: value, TTL: 60, Comment: Comment}, nil)
+}
+
+// DeleteTXT removes the TXT records of name holding value.
+func (c *Client) DeleteTXT(ctx context.Context, zoneID, name, value string) error {
+	rs, err := c.TXT(ctx, zoneID, name)
+	if err != nil {
+		return err
+	}
+	for _, r := range rs {
+		if strings.Trim(r.Content, `"`) == value {
+			if err := c.do(ctx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+r.ID, nil, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// CheckOriginCA lists the zone's Origin CA certificates: it fails when
+// the token lacks Zone → SSL and Certificates (creating one needs Edit,
+// which cannot be checked without creating a certificate).
+func (c *Client) CheckOriginCA(ctx context.Context, zoneID string) error {
+	return c.do(ctx, http.MethodGet, "/certificates?zone_id="+url.QueryEscape(zoneID), nil, nil)
+}
+
 // Upsert results.
 const (
 	Created   = "created"
@@ -197,25 +278,50 @@ func (c *Client) UpsertA(ctx context.Context, zoneID, name, ip string, proxied b
 	if err != nil {
 		return "", err
 	}
-	var a *Record
-	for i := range rs {
-		switch rs[i].Type {
+	var as []Record
+	for _, r := range rs {
+		switch r.Type {
 		case "CNAME":
-			return "", &Error{Msg: name + " is a CNAME to " + rs[i].Content + " — change it in the dashboard"}
+			return "", &Error{Msg: name + " is a CNAME to " + r.Content + " — change it in the dashboard"}
 		case "A":
-			if a == nil {
-				a = &rs[i]
-			}
+			as = append(as, r)
 		}
 	}
 	body := Record{Type: "A", Name: name, Content: ip, Proxied: proxied, TTL: 1, Comment: Comment}
-	if a == nil {
+	if len(as) == 0 {
 		return Created, c.do(ctx, http.MethodPost, "/zones/"+zoneID+"/dns_records", body, nil)
 	}
-	if a.Content == ip && a.Proxied == proxied {
+	// Keep the record that already holds ip (else the first) and delete
+	// every other A record: a stale second address would send part of
+	// the traffic elsewhere, and patching onto an existing ip is refused
+	// as a duplicate.
+	keep := 0
+	for i, r := range as {
+		if r.Content == ip {
+			keep = i
+			break
+		}
+	}
+	changed := false
+	if k := as[keep]; k.Content != ip || k.Proxied != proxied {
+		if err := c.do(ctx, http.MethodPatch, "/zones/"+zoneID+"/dns_records/"+k.ID, body, nil); err != nil {
+			return "", err
+		}
+		changed = true
+	}
+	for i, r := range as {
+		if i == keep {
+			continue
+		}
+		if err := c.do(ctx, http.MethodDelete, "/zones/"+zoneID+"/dns_records/"+r.ID, nil, nil); err != nil {
+			return "", err
+		}
+		changed = true
+	}
+	if !changed {
 		return Unchanged, nil
 	}
-	return Updated, c.do(ctx, http.MethodPatch, "/zones/"+zoneID+"/dns_records/"+a.ID, body, nil)
+	return Updated, nil
 }
 
 // DeleteRecords removes the A and AAAA records of name; the number gone.
@@ -310,9 +416,11 @@ func FetchSync(ctx context.Context, client *http.Client) (Sync, error) {
 			return s, err
 		}
 		for _, f := range strings.Fields(body) {
-			if strings.Contains(f, "/") {
-				s.Ranges = append(s.Ranges, f)
+			r, err := checkRange(f)
+			if err != nil {
+				return Sync{}, err
 			}
+			s.Ranges = append(s.Ranges, r)
 		}
 	}
 	if len(s.Ranges) < 10 {
@@ -322,6 +430,21 @@ func FetchSync(ctx context.Context, client *http.Client) (Sync, error) {
 		s.AOPCA = ca
 	}
 	return s, nil
+}
+
+// checkRange accepts one entry of cloudflare.com/ips-v4|v6 only when it is
+// a CIDR that is not /0 (which would trust every client's
+// CF-Connecting-IP), and returns it in canonical form — so nothing but an
+// address range ever reaches set_real_ip_from.
+func checkRange(f string) (string, error) {
+	_, n, err := net.ParseCIDR(f)
+	if err != nil {
+		return "", &Error{Msg: "unexpected answer from cloudflare.com/ips: " + strconv.Quote(f) + " is not an IP range"}
+	}
+	if ones, _ := n.Mask.Size(); ones == 0 {
+		return "", &Error{Msg: "unexpected answer from cloudflare.com/ips: " + f + " would trust every address"}
+	}
+	return n.String(), nil
 }
 
 // RealIPConf is conf.d/cloudflare-realip.conf for ranges.

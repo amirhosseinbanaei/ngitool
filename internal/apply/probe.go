@@ -126,7 +126,7 @@ func Causes(status int, kinds []string) []string {
 		case model.KindContainer:
 			out = append(out, "container member: it is stopped, not on a network the instance shares (RP-05), or listens on another port")
 		case model.KindService:
-			out = append(out, "compose service: a plain `docker compose up` may have dropped it from the shared network (DOCK-07), or it listens on another port")
+			out = append(out, "compose service: NgiTool's network lines may be gone from its compose file, so a docker compose up dropped it from the shared network (DOCK-07: ngitool app fix), or it listens on another port")
 		case model.KindHostPort:
 			out = append(out, "host port: nothing listens there, it listens on 127.0.0.1 only, or a firewall blocks the docker bridge (RP-06)")
 		case model.KindAddress:

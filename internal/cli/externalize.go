@@ -21,8 +21,9 @@ const confRoot = "/etc/nginx"
 
 // externalizeCmd is CONF-06's opt-in: an nginx inside a compose project
 // whose config is baked into the image gets that config copied to the host
-// and bind-mounted back through the app's override (the same writer that
-// attaches services), so it becomes writable and adoptable.
+// and bind-mounted back by marked volumes lines in the project's compose
+// file (the same in-place editor that attaches services), so it becomes
+// writable and adoptable.
 func externalizeCmd(e *env) *cobra.Command {
 	var verbose bool
 	c := &cobra.Command{
@@ -30,8 +31,9 @@ func externalizeCmd(e *env) *cobra.Command {
 		Short: "copy a config baked into an image to the host and mount it (CONF-06)",
 		Long: "For an nginx service of a compose project with no bind mount over " + confRoot + ":\n" +
 			"  1. docker cp <container>:" + confRoot + " → /var/lib/ngitool/externalized/<app>/\n" +
-			"  2. the app's override bind-mounts it over " + confRoot + " (writable: images that write their\n" +
-			"     config at start, like the official image's templates/, keep working)\n" +
+			"  2. marked volumes lines in the project's compose file bind-mount it over " + confRoot + "\n" +
+			"     (diff first, a backup kept; writable: images that write their config at start, like the\n" +
+			"     official image's templates/, keep working)\n" +
 			"  3. the service is recreated (up -d --no-deps) on confirm\n" +
 			"The project is linked first when it is not yet. Afterwards `ngitool instance adopt <id>` works.",
 		Annotations: map[string]string{annSynopsis: "externalize <id>"},
@@ -86,7 +88,8 @@ func externalizeCmd(e *env) *cobra.Command {
 					return errors.New(in.Name + " has no compose labels to link its project from — link it first: ngitool app link <dir>")
 				}
 				name := compose.UniqueName(in.Project, func(n string) bool { return st.App(n) != nil })
-				app = &compose.App{Name: name, Project: in.Project, WorkingDir: in.WorkingDir, Files: files, Owner: compose.OwnerOf(in.WorkingDir), LinkedAt: stamp()}
+				app = &compose.App{Name: name, Project: in.Project, WorkingDir: in.WorkingDir, Owner: compose.OwnerOf(in.WorkingDir), LinkedAt: stamp()}
+				app.Files, app.LegacyOverride = e.splitOverride(files)
 			}
 			for svc := range app.Mounts {
 				if svc != in.Service {
@@ -94,18 +97,32 @@ func externalizeCmd(e *env) *cobra.Command {
 				}
 			}
 			dest := filepath.Join(e.paths.Externals, app.Name)
+			mount := compose.Mount{Source: dest, Target: confRoot}
+			file, err := compose.ServiceFile(app.OwnFiles(e.paths.Overrides), in.Service)
+			if err != nil {
+				return err
+			}
+			src, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			ed, err := compose.AddMount(src, compose.MountSpec{Service: in.Service, Source: dest, Target: confRoot})
+			if err != nil {
+				return refused(err, file, compose.ManualMountSnippet(in.Service, mount))
+			}
+			mount.File = file
 			pairs := [][2]string{{"Instance", in.Name + ui.Muted("  "+in.ID)}}
 			if link {
 				pairs = append(pairs, [2]string{"Link app", app.Name + ui.Muted("  "+app.WorkingDir+" · "+strings.Join(app.Files, ", "))})
 			}
 			pairs = append(pairs,
 				[2]string{"Copy", in.Container + ":" + confRoot + " → " + dest},
-				[2]string{"Override", compose.OverridePath(e.paths.Overrides, app.Name) + ui.Muted("  bind "+dest+" → "+confRoot)},
+				[2]string{"Compose file", file + ui.Muted("  marked lines: bind "+dest+" → "+confRoot)},
 				[2]string{"Recreate", in.Service + ui.Muted("  up -d --no-deps")})
 			ui.Plan("Externalize "+in.Name, pairs)
 			ui.Explain("Copies the config out of the image and mounts it back, so NgiTool can write it from the host; the image is unchanged",
 				in.Service+" is recreated: a few seconds of downtime; afterwards its config lives in "+dest,
-				"remove the mount from "+compose.OverridePath(e.paths.Overrides, app.Name)+" and recreate: the image's config comes back")
+				"remove the lines marked \"# ngitool: externalized config\" from "+filepath.Base(file)+" and recreate: the image's config comes back")
 			if ok, err := ui.Sure(e.yes, "Externalize "+in.Name+"?", ""); err != nil || !ok {
 				if err == nil {
 					err = errCancelled
@@ -137,23 +154,25 @@ func externalizeCmd(e *env) *cobra.Command {
 				}
 				ui.Done("Linked " + app.Name)
 			}
+			b, err := e.composeBin(ctx)
+			if err != nil {
+				return err
+			}
+			if err := e.writeCompose(ctx, b, *app, composeEdit{path: file, ed: ed, what: "bind " + dest + " → " + confRoot}, true, false); err != nil {
+				return err
+			}
 			updated, err := e.updateApp(ctx, app.Name, func(a *compose.App) error {
 				if a.Mounts == nil {
 					a.Mounts = map[string][]compose.Mount{}
 				}
-				a.Mounts[in.Service] = []compose.Mount{{Source: dest, Target: confRoot}}
+				a.Mounts[in.Service] = []compose.Mount{mount}
 				return nil
 			})
 			if err != nil {
 				return err
 			}
-			ui.Done("Wrote " + updated.Override)
-			b, err := e.composeBin(ctx)
-			if err != nil {
-				return err
-			}
 			steps := compose.Steps(compose.Up, compose.Opts{NoDeps: true}, []string{in.Service})
-			printWillRun(b, updated.Compose(), steps)
+			e.printWillRun(b, updated.Compose(), steps)
 			if err := e.runSteps(ctx, b, *updated, "externalize", steps, []string{in.Service}, verbose); err != nil {
 				return err
 			}

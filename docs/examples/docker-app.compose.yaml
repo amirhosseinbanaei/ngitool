@@ -4,10 +4,12 @@
 #   ngitool app link /path/to/shop
 #   ngitool route add shop.example.com --to app:shop/web:3000
 #
-# Without the `edge` network block below, `route add` offers to attach the
-# service through NgiTool's override (/var/lib/ngitool/overrides/shop.yaml)
-# instead — then always start it with `ngitool app up shop`, never a plain
-# `docker compose up` (it would drop the override: DOCK-07).
+# With the `edge` network block below written by hand, NgiTool reuses it.
+# Without it, `route add --connect` (or `ngitool app attach shop web`) adds
+# the same lines itself, each ending in `# ngitool`, after showing the diff.
+# Either way a plain `docker compose up -d` keeps web on the edge network —
+# commit the lines. If they go missing (a git checkout), `ngitool app fix
+# shop` writes them back (DOCK-07).
 
 services:
   web:

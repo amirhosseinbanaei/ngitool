@@ -6,9 +6,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/key"
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/huh"
+	"charm.land/bubbles/v2/key"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/huh/v2"
 )
 
 var (
@@ -163,9 +163,18 @@ func MultiSelect(o MultiOpts) ([]string, error) {
 	if o.Note != "" {
 		field.Description(o.Note)
 	}
-	if h := Rows() - 7; len(o.Options) > h && h > 3 {
-		field.Height(h)
+	// The height counts the title and note too. huh v2 needs it set: left
+	// unset it takes the options' height and then subtracts the title, so
+	// the last option would scroll out of view.
+	head := 1
+	if o.Note != "" {
+		head += strings.Count(o.Note, "\n") + 1
 	}
+	rows := len(o.Options)
+	if h := Rows() - 7; rows > h && h > 3 {
+		rows = h
+	}
+	field.Height(rows + head)
 
 	// apply pushes sel into the field: headings show ticked when their whole
 	// group is, and the cursor is put back where it was.
@@ -191,9 +200,9 @@ func MultiSelect(o MultiOpts) ([]string, error) {
 			}
 		}
 		field.Options(opts...)
-		msgs := []tea.Msg{tea.KeyMsg{Type: tea.KeyHome}}
+		msgs := []tea.Msg{tea.KeyPressMsg{Code: tea.KeyHome}}
 		for i := 0; i < hovered; i++ {
-			msgs = append(msgs, tea.KeyMsg{Type: tea.KeyDown})
+			msgs = append(msgs, tea.KeyPressMsg{Code: tea.KeyDown})
 		}
 		return msgs
 	}
@@ -220,10 +229,10 @@ func MultiSelect(o MultiOpts) ([]string, error) {
 		}
 		return -1
 	}
-	intercept := func(k tea.KeyMsg) []tea.Msg {
+	intercept := func(k tea.KeyPressMsg) []tea.Msg {
 		h := hoveredIndex()
 		switch k.String() {
-		case " ", "x":
+		case "space", " ", "x":
 			if h < 0 {
 				return []tea.Msg{}
 			}
@@ -454,14 +463,14 @@ type promptModel struct {
 	filterer  interface{ GetFiltering() bool }
 	summary   func() string
 	footer    func() string
-	intercept func(tea.KeyMsg) []tea.Msg
+	intercept func(tea.KeyPressMsg) []tea.Msg
 	state     outcome
 }
 
 func (m *promptModel) Init() tea.Cmd { return m.form.Init() }
 
 func (m *promptModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if k, ok := msg.(tea.KeyMsg); ok {
+	if k, ok := msg.(tea.KeyPressMsg); ok {
 		filtering := m.filterer != nil && m.filterer.GetFiltering()
 		switch k.String() {
 		case "ctrl+c":
@@ -492,7 +501,9 @@ func (m *promptModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m *promptModel) View() string {
+func (m *promptModel) View() tea.View { return tea.NewView(m.text()) }
+
+func (m *promptModel) text() string {
 	switch m.state {
 	case finished:
 		if s := m.summary(); s != "" {
@@ -510,7 +521,7 @@ func (m *promptModel) View() string {
 }
 
 func runField(field huh.Field, filterer interface{ GetFiltering() bool }, summary, footer func() string,
-	intercept func(tea.KeyMsg) []tea.Msg) error {
+	intercept func(tea.KeyPressMsg) []tea.Msg) error {
 	if !CanPrompt() {
 		return ErrNoTTY
 	}

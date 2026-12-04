@@ -34,6 +34,11 @@ services:
       - /var/cache/nginx
       - /var/run
       - /tmp
+    # The master starts as root only to bind :80/:443 and drop to the nginx
+    # user; nothing in the container may gain privileges through setuid
+    # binaries afterwards.
+    security_opt:
+      - no-new-privileges:true
     networks:
       - edge
     healthcheck:
@@ -53,11 +58,29 @@ services:
     entrypoint:
       - /bin/sh
       - -c
-      - "trap exit TERM; while :; do certbot renew --quiet; sleep 12h & wait $${!}; done"
+      # Not --quiet: a failed renewal must show in `docker logs` (and in
+      # data/letsencrypt-log/), or certificates expire unnoticed.
+      - "trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done"
     volumes:
       - ./data/letsencrypt:/etc/letsencrypt
+      - ./data/letsencrypt-log:/var/log/letsencrypt  # renewal logs outlive the container
       - ./data/acme:/var/acme                   # webroot for HTTP-01 (served by nginx on :80)
-      - ./secrets/cloudflare.ini:/secrets/cloudflare.ini:ro
+      # The whole secrets/ directory: cloudflare.ini (older renewal configs
+      # name /secrets/cloudflare.ini) and secrets/dns/<account>.ini|json, the
+      # per-account copies NgiTool writes for DNS-01.
+      - ./secrets:/secrets:ro
+      # NgiTool itself, for DNS-01 through DigitalOcean or Hetzner: certbot's
+      # --manual-auth-hook runs `ngitool dns acme-hook` (a static binary).
+      # NGITOOL_BIN is written to .env by `ngitool edge init|up`; a missing
+      # file fails the start instead of Docker inventing a directory.
+      - type: bind
+        source: ${NGITOOL_BIN:-/usr/local/bin/ngitool}
+        target: /usr/local/bin/ngitool
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt:
+      - no-new-privileges:true
     logging: *logging
 
 networks:

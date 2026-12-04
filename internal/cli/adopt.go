@@ -105,7 +105,7 @@ func (e *env) adopt(cmd *cobra.Command, rep *discover.Report, st *model.State, i
 		if strings.Contains(in.Caps.Write.Reason, "CONF-06") {
 			ui.Hint("What it needs: the config on the host, mounted into the container.")
 			if in.Kind == discover.KindCompose {
-				ui.Hint(ui.SymArrow + " NgiTool does it through the app's override: ngitool instance externalize " + in.ID)
+				ui.Hint(ui.SymArrow + " NgiTool does it with marked volumes lines in the app's compose file: ngitool instance externalize " + in.ID)
 			} else {
 				ui.Hint("  docker cp " + firstNonEmpty(in.Container, in.Name) + ":/etc/nginx /srv/" + in.Name + "-nginx")
 				ui.Hint("  then mount it: -v /srv/" + in.Name + "-nginx:/etc/nginx and recreate the container")
@@ -118,6 +118,10 @@ func (e *env) adopt(cmd *cobra.Command, rep *discover.Report, st *model.State, i
 		return err
 	}
 	a.At = model.Now(time.Now())
+	if x := st.OverlappingRoot(in.ID, a.HostRoot); x != nil {
+		return fmt.Errorf("%s keeps its files in %s, which %s (adopted) already uses (%s) — each apply would delete the other's files; give one of them its own config directory",
+			in.Name, a.HostRoot, x.ID, x.HostRoot)
+	}
 	h := in.Summary.Hook
 	var inc *apply.IncludeEdit
 	pairs := [][2]string{
@@ -175,6 +179,9 @@ func (e *env) adopt(cmd *cobra.Command, rep *discover.Report, st *model.State, i
 	_, err = e.change(cmd.Context(), rep, in, f, "instance adopt "+in.ID, nil, func(next *model.State) error {
 		if next.Adopted(in.ID) != nil {
 			return errors.New(in.Name + " was adopted meanwhile")
+		}
+		if x := next.OverlappingRoot(in.ID, a.HostRoot); x != nil {
+			return errors.New(x.ID + " was adopted meanwhile with the same directory " + x.HostRoot)
 		}
 		next.Instances = append(next.Instances, a)
 		return nil
@@ -275,7 +282,11 @@ func releaseCmd(e *env) *cobra.Command {
 				}
 			}
 			if len(routes) > 0 && !f.dryRun {
-				ui.Explain("removes "+strconv.Itoa(len(routes))+" routes and their pools from "+in.Name, "those hosts stop being served by it", "ngitool rollback "+in.ID+" restores the files and state")
+				// rollback works only on an adopted instance, so undoing a
+				// release is adopt first, then rollback to the snapshot this
+				// release takes ("before: instance release …").
+				ui.Explain("removes "+strconv.Itoa(len(routes))+" routes and their pools from "+in.Name, "those hosts stop being served by it",
+					"ngitool instance adopt "+in.ID+", then ngitool rollback "+in.ID+" and pick the snapshot taken before \"instance release\"")
 			}
 			_, err = e.change(ctx, rep, in, f, "instance release "+in.ID, nil, func(next *model.State) error {
 				for _, r := range next.RoutesOn(in.ID) {

@@ -25,6 +25,9 @@ var (
 func NormalizeHost(h string) (string, error) {
 	h = strings.TrimSpace(h)
 	if strings.HasPrefix(h, "~") {
+		if err := ConfWord("regex server name", h); err != nil {
+			return "", err
+		}
 		if _, err := regexp.Compile(strings.TrimPrefix(h, "~")); err != nil {
 			return "", fmt.Errorf("invalid regex server name: %v (RP-19)", err)
 		}
@@ -324,6 +327,9 @@ func ParseMember(spec string) (Member, string, error) {
 			return m, "", fmt.Errorf("invalid static dir: %s", rest)
 		}
 		m.Ref = dir
+		if err := memberRefProblem(m); err != nil {
+			return m, "", err
+		}
 		return m, "", nil
 	case "unix":
 		m.Kind = KindUnix
@@ -362,6 +368,9 @@ func ParseMember(spec string) (Member, string, error) {
 			return m, "", fmt.Errorf("unknown member %q — container:NAME:PORT, service:PROJECT/SERVICE:PORT, port:PORT, unix:/path or HOST:PORT", spec)
 		}
 		m.Kind, m.Ref, m.Port = KindAddress, h, p
+	}
+	if err := memberRefProblem(m); err != nil {
+		return m, "", err
 	}
 	if params != "" {
 		for _, kv := range strings.Split(params, ",") {

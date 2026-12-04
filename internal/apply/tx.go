@@ -366,12 +366,23 @@ func (t *tx) run(ctx context.Context) (*Result, error) {
 		raw = append(raw, p)
 	}
 	sort.Strings(raw)
+	defer enterCritical()()
 	m, err := takeSnapshot(t.d.Paths.Backups, t.in.ID, t.d.Now(), t.c.Summary, res.Summary(), snapFiles, raw, t.d.Paths.State)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot failed, nothing was changed: %w", err)
 	}
 	res.Snapshot = m
 	restore := func() error { return m.restore(t.inPlace) }
+	if wasInterrupted() {
+		return res, ErrInterrupted // nothing was written yet
+	}
+	// stopNow is Ctrl-C noticed between steps: put the snapshot back.
+	stopNow := func() (*Result, error) {
+		if rerr := restore(); rerr != nil {
+			return res, fmt.Errorf("interrupted, and the snapshot could not be restored: %v — run: ngitool rollback %s", rerr, t.in.ID)
+		}
+		return res, ErrInterrupted
+	}
 
 	// Write: stage everything first so a full disk fails before any live
 	// file changes (APPLY-07, APPLY-09), then swap.
@@ -417,6 +428,9 @@ func (t *tx) run(ctx context.Context) (*Result, error) {
 	if t.locDir != "" {
 		removeEmptyDirs(t.locDir, keep)
 	}
+	if wasInterrupted() {
+		return stopNow()
+	}
 
 	// nginx -t (APPLY-01, APPLY-02 for stopped containers).
 	var tr driver.Result
@@ -441,6 +455,9 @@ func (t *tx) run(ctx context.Context) (*Result, error) {
 			return res, fmt.Errorf("%v; %v", &TestError{Output: tr.Output, File: tr.File, Line: tr.Line}, rerr)
 		}
 		return res, &TestError{Output: tr.Output, File: tr.File, Line: tr.Line}
+	}
+	if wasInterrupted() {
+		return stopNow() // tested but not reloaded: nothing live changed
 	}
 
 	// Reload (APPLY-03, APPLY-10).
@@ -480,7 +497,9 @@ func (t *tx) run(ctx context.Context) (*Result, error) {
 	res.Reloaded = true
 
 	// Probe: through the instance's own listener with the route's Host.
-	if t.d.Prober != nil && len(t.c.Probe) > 0 && !t.c.Release {
+	// After a successful reload, Ctrl-C only skips the probe: the new
+	// config is live and valid, so state is saved to match it.
+	if t.d.Prober != nil && len(t.c.Probe) > 0 && !t.c.Release && !wasInterrupted() {
 		if t.d.Settle > 0 {
 			time.Sleep(t.d.Settle)
 		}
@@ -489,7 +508,11 @@ func (t *tx) run(ctx context.Context) (*Result, error) {
 	return res, t.save(res)
 }
 
-var emergRE = regexp.MustCompile(`\[(emerg|alert)\][^\n]*`)
+// emergRE matches error-log lines only ("2026/10/01 12:00:00 [emerg] 1#1:
+// …" or "nginx: [emerg] …"). Official images send the access log to the
+// same stream, and a client could otherwise request /[alert]x and make
+// every apply look like a failed reload.
+var emergRE = regexp.MustCompile(`(?m)^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d|nginx:) \[(?:emerg|alert)\][^\n]*`)
 
 // emergLines are the fatal lines of nginx's log, e.g. a bind() failure.
 func emergLines(log string) string {

@@ -54,7 +54,7 @@ func renderHelp(cmd *cobra.Command) string {
 	w("")
 	w(ui.Bold("USAGE"))
 	rows := [][]string{
-		{"ngitool", ui.Muted("interactive menu")},
+		{"ngitool", ui.Muted("the dashboard (on a terminal); ngitool menu is the classic menu")},
 		{"ngitool <command> [args] [flags]", ui.Muted("run one thing and exit")},
 	}
 	b.WriteString(listing(rows))

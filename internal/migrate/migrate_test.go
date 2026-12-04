@@ -239,7 +239,7 @@ func TestMappingOfEverySourceType(t *testing.T) {
 		t.Errorf("unmanaged: %v", l.Unmanaged)
 	}
 	id := model.EdgeInstanceID(dir)
-	p := Map(l, &model.State{}, Options{Instance: id, Project: "edge", OverrideDir: "/var/lib/ngitool/overrides", Now: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)})
+	p := Map(l, &model.State{}, Options{Instance: id, Project: "edge", Now: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)})
 	n := p.Next
 	if len(p.Drift) != 0 || len(p.Blockers()) != 0 {
 		t.Fatalf("drift %v blockers %+v", p.Drift, p.Blockers())
@@ -303,7 +303,7 @@ func TestMappingOfEverySourceType(t *testing.T) {
 	}
 	a := n.App("shop")
 	if a == nil || a.Project != "shop" || a.WorkingDir != filepath.Join(projects, "shop") || a.Files[0] != filepath.Join(projects, "shop", "compose.yaml") ||
-		a.Override != "/var/lib/ngitool/overrides/shop.yaml" || a.Attached["web"].Alias != "shop-web" || a.Attached["web"].Network != "edge" {
+		a.LegacyOverride != filepath.Join(dir, "apps", "shop", "edge.override.yaml") || a.Attached["web"].Alias != "shop-web" || a.Attached["web"].Network != "edge" || a.Attached["web"].File != "" {
 		t.Errorf("app: %+v", a)
 	}
 	if n.App("gone") != nil {
@@ -312,7 +312,7 @@ func TestMappingOfEverySourceType(t *testing.T) {
 	var warnedBroken, noted bool
 	for _, f := range p.Findings {
 		warnedBroken = warnedBroken || (f.Code == "DOCK-10" && strings.Contains(f.Msg, "apps/gone"))
-		noted = noted || (f.Code == "MIG-04" && strings.Contains(f.Msg, "ngitool app up shop"))
+		noted = noted || (f.Code == "MIG-04" && strings.Contains(f.Msg, "ngitool app inline shop"))
 	}
 	if !warnedBroken || !noted {
 		t.Errorf("findings: %+v", p.Findings)
@@ -326,7 +326,7 @@ func TestMappingOfEverySourceType(t *testing.T) {
 func TestDryRunVerdict(t *testing.T) {
 	dir, _ := fixture(t)
 	l, _ := Read(dir)
-	p := Map(l, &model.State{}, Options{Instance: model.EdgeInstanceID(dir), Project: "edge", OverrideDir: "/var/lib/ngitool/overrides"})
+	p := Map(l, &model.State{}, Options{Instance: model.EdgeInstanceID(dir), Project: "edge"})
 	r, err := DryRun(context.Background(), fixtureEnv(dir), p)
 	if err != nil {
 		t.Fatal(err)

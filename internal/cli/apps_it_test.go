@@ -27,9 +27,12 @@ const (
 // front ngitool-it-front on 127.0.0.1:18080, and two compose projects in a
 // temp dir (ngitool-it-app1: compose.yaml + compose.prod.yaml;
 // ngitool-it-app2: docker/compose.dev.yml with a tiny build). It links
-// both through flags, attaches app1's web through the override, routes it,
-// breaks it with a plain `docker compose up` (DOCK-07), fixes it, rebuilds
-// app2 with --no-cache and takes both down with -v. No other project,
+// both through flags, attaches app1's web by editing its compose.yaml,
+// routes it, shows that plain `docker compose up -d --build` and `down` +
+// `up` in the project keep the route answering, breaks it by reverting the
+// lines (DOCK-07), fixes it, rebuilds app2 with --no-cache (and the
+// default dangling builder prune), takes both down with -v and unlinks
+// app1, which gives compose.yaml back byte for byte. No other project,
 // network or container is touched.
 func TestIntegrationComposeApps(t *testing.T) {
 	if os.Getenv("NGITOOL_IT") != "1" {
@@ -182,8 +185,10 @@ func TestIntegrationComposeApps(t *testing.T) {
 		t.Errorf("up shows the exact command:\n%s", out)
 	}
 
-	// Route it: web is not on ngitool-it, so --connect attaches it through
-	// the override and recreates only web.
+	// Route it: web is not on ngitool-it, so --connect adds the network
+	// lines to app1's compose.yaml and recreates only web.
+	composeFile := filepath.Join(app1, "compose.yaml")
+	orig, _ := os.ReadFile(composeFile)
 	ngt(ExitOK, "instance", "adopt", front, "--yes")
 	ngt(ExitOK, "route", "add", "app1.it.example.com", "--instance", front, "--to", "app:app1/web:80", "--connect", "--yes")
 	if code, body := waitFor("app1.it.example.com", 200); code != 200 || body != "app1" {
@@ -192,15 +197,50 @@ func TestIntegrationComposeApps(t *testing.T) {
 	if s := lsDrift("app1"); s != compose.NetOK {
 		t.Errorf("drift after attach: %s", s)
 	}
-
-	// A plain docker compose up without the override: drift, then 502 (DOCK-07).
-	plain := exec.Command("docker", "compose", "-p", itApp1, "--project-directory", app1, "-f", filepath.Join(app1, "compose.yaml"), "-f", filepath.Join(app1, "compose.prod.yaml"), "up", "-d", "--force-recreate")
-	plain.Dir = app1
-	if b, err := plain.CombinedOutput(); err != nil {
-		t.Fatalf("plain up: %v\n%s", err, b)
+	edited, _ := os.ReadFile(composeFile)
+	if !compose.HasNetwork(edited, "web", network, "app1-web") || !strings.Contains(string(edited), "# ngitool: edge network") {
+		t.Fatalf("compose.yaml after attach:\n%s", edited)
 	}
+	if ents, _ := os.ReadDir(e.paths.Overrides); len(ents) != 0 {
+		t.Errorf("an override file was written: %v", ents)
+	}
+
+	// Plain compose in the project's own directory, without NgiTool: the
+	// network lines are in compose.yaml, so the route keeps answering.
+	plain := func(args ...string) {
+		t.Helper()
+		c := exec.Command("docker", append([]string{"compose"}, args...)...)
+		c.Dir = app1
+		b, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker compose %s: %v\n%s", strings.Join(args, " "), err, b)
+		}
+		t.Logf("$ (cd app1 && docker compose %s)\n%s", strings.Join(args, " "), b)
+	}
+	plain("up", "-d", "--build", "--force-recreate")
+	if code, body := waitFor("app1.it.example.com", 200); code != 200 || body != "app1" {
+		t.Errorf("after a plain docker compose up -d --build: %d %q", code, body)
+	}
+	if s := lsDrift("app1"); s != compose.NetOK {
+		t.Errorf("drift after a plain up (fewer -f files is only a note): %s", s)
+	}
+	plain("down")
+	plain("up", "-d")
+	if code, body := waitFor("app1.it.example.com", 200); code != 200 || body != "app1" {
+		t.Errorf("after a plain docker compose down && up -d: %d %q", code, body)
+	}
+
+	// DOCK-07: the lines are reverted (a git checkout), and the next plain
+	// up drops web off the network: 502 until app fix.
+	if err := os.WriteFile(composeFile, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s := lsDrift("app1"); s != compose.NetLines {
+		t.Errorf("drift with the lines gone: %s", s)
+	}
+	plain("up", "-d", "--force-recreate")
 	if s := lsDrift("app1"); s != compose.NetDetached {
-		t.Errorf("drift after a plain up: %s", s)
+		t.Errorf("drift after a plain up without the lines: %s", s)
 	}
 	if code, _ := waitFor("app1.it.example.com", 502); code != 502 {
 		t.Errorf("detached route answers %d, want 502", code)
@@ -209,9 +249,9 @@ func TestIntegrationComposeApps(t *testing.T) {
 		t.Errorf("doctor: %+v", r)
 	}
 
-	// app fix recreates with the override: 200 again.
+	// app fix writes the lines back and recreates web: 200 again.
 	out = ngt(ExitOK, "app", "fix", "app1", "--yes")
-	if !strings.Contains(out, "--force-recreate --no-deps web") || !strings.Contains(out, filepath.Join(e.paths.Overrides, "app1.yaml")) {
+	if !strings.Contains(out, "--force-recreate --no-deps web") || !strings.Contains(out, "Edited "+composeFile) {
 		t.Errorf("fix command:\n%s", out)
 	}
 	if code, body := waitFor("app1.it.example.com", 200); code != 200 || body != "app1" {
@@ -221,10 +261,14 @@ func TestIntegrationComposeApps(t *testing.T) {
 		t.Errorf("drift after fix: %s", s)
 	}
 
-	// Rebuild a tiny build context with --no-cache.
+	// Rebuild a tiny build context with --no-cache: the dangling build
+	// cache is pruned right after the build (the default, never --all here).
 	out = ngt(ExitOK, "app", "rebuild", "app2", "--no-cache", "--yes")
-	if !strings.Contains(out, "build --no-cache") || !strings.Contains(out, "web") {
+	if !strings.Contains(out, "build --no-cache") || !strings.Contains(out, "web") || !strings.Contains(out, "docker builder prune -f") || !strings.Contains(out, "Build cache pruned") {
 		t.Errorf("rebuild:\n%s", out)
+	}
+	if strings.Contains(out, "prune -a") {
+		t.Error("the IT must only prune dangling build cache")
 	}
 	if got := docker("inspect", "-f", "{{.State.Running}}", itApp2+"-web-1"); got != "true" {
 		t.Errorf("app2 not running after rebuild: %s", got)
@@ -240,5 +284,10 @@ func TestIntegrationComposeApps(t *testing.T) {
 	// 502 once nginx re-resolves; 504 while it still holds the old address.
 	if code, _ := get("app1.it.example.com"); code != 502 && code != 504 {
 		t.Errorf("route of a downed app answers %d", code)
+	}
+	// unlink takes NgiTool's lines out: compose.yaml is the original again.
+	ngt(ExitOK, "app", "unlink", "app1", "--yes", "--keep-running")
+	if b, _ := os.ReadFile(composeFile); string(b) != string(orig) {
+		t.Errorf("compose.yaml after unlink:\n%s", b)
 	}
 }

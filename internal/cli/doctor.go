@@ -17,6 +17,7 @@ import (
 	"github.com/amirhosseinbanaei/NgiTool/internal/discover"
 	"github.com/amirhosseinbanaei/NgiTool/internal/execx"
 	"github.com/amirhosseinbanaei/NgiTool/internal/model"
+	"github.com/amirhosseinbanaei/NgiTool/internal/state"
 	"github.com/amirhosseinbanaei/NgiTool/internal/ui"
 	"github.com/amirhosseinbanaei/NgiTool/internal/update"
 	"github.com/amirhosseinbanaei/NgiTool/internal/version"
@@ -27,6 +28,7 @@ type Check struct {
 	ID    string
 	Label string
 	Run   func(ctx context.Context, e *env) CheckResult
+	Group string // a sub-heading the check is listed under ("" for the first block)
 }
 
 // CheckResult is what a check found and, when it is not ok, how to fix it.
@@ -46,12 +48,20 @@ var checks = []Check{
 	{ID: "front-door", Label: "Front door", Run: checkFrontDoor},
 	{ID: "configs", Label: "nginx configs", Run: checkConfigs},
 	{ID: "apps", Label: "Linked apps", Run: checkApps},
+	{ID: "overrides", Label: "Compose overrides", Run: checkOverrides},
+	{ID: "routes", Label: "Routes & pools", Run: checkRoutesPools},
 	{ID: "state", Label: "State directory", Run: checkStateDir},
 	{ID: "updates", Label: "Update source", Run: checkUpdates},
+	{ID: "dns-accounts", Label: "DNS accounts", Run: checkDNSAccounts, Group: groupDNS},
+	{ID: "zones", Label: "Zone owners", Run: checkZoneOwners, Group: groupDNS},
+	{ID: "zone-certs", Label: "Zone certificates", Run: checkZoneCertUse, Group: groupDNS},
+	{ID: "cert-expiry", Label: "Expiry", Run: checkCertExpiry, Group: groupDNS},
+	{ID: "secrets-mount", Label: "certbot secrets", Run: checkSecretsMount, Group: groupDNS},
 }
 
 type doctorLine struct {
 	ID     string `json:"id"`
+	Group  string `json:"group,omitempty"`
 	Label  string `json:"label"`
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
@@ -62,7 +72,7 @@ func doctorCmd(e *env) *cobra.Command {
 	var asJSON bool
 	c := &cobra.Command{
 		Use:         "doctor",
-		Short:       "root, docker, compose, ss, front door, configs, apps, state, updates",
+		Short:       "root, docker, compose, ss, front door, configs, apps, routes, DNS accounts, certificates, state, updates",
 		Long:        "Runs every check at once and prints ✔ ok, ! warning or ✖ failed, with a fix for each line that is not ok.\nExits 1 when a check failed.",
 		Annotations: map[string]string{annGroup: "server", annSynopsis: "doctor [--json]"},
 		Args:        noArgs,
@@ -80,7 +90,7 @@ func doctorCmd(e *env) *cobra.Command {
 			failed, warned := 0, 0
 			for i, ch := range checks {
 				r := results[i]
-				lines[i] = doctorLine{ID: ch.ID, Label: ch.Label, Status: r.Status.String(), Detail: r.Detail, Fix: r.Fix}
+				lines[i] = doctorLine{ID: ch.ID, Group: ch.Group, Label: ch.Label, Status: r.Status.String(), Detail: r.Detail, Fix: r.Fix}
 				switch r.Status {
 				case ui.StatusFail:
 					failed++
@@ -98,7 +108,15 @@ func doctorCmd(e *env) *cobra.Command {
 				for _, ch := range checks {
 					lw = max(lw, ui.Width(ch.Label))
 				}
+				group := ""
 				for i, ch := range checks {
+					if ch.Group != group {
+						group = ch.Group
+						if group != "" {
+							ui.Plain("")
+							ui.Plain("  " + ui.Bold(group))
+						}
+					}
 					for _, l := range ui.CheckLine(results[i].Status, ui.Pad(ch.Label, lw), results[i].Detail, results[i].Fix) {
 						ui.Plain(l)
 					}
@@ -226,14 +244,17 @@ func checkStateDir(_ context.Context, e *env) CheckResult {
 	return CheckResult{Status: ui.StatusOK, Detail: dir + " (created on first change)"}
 }
 
-func checkUpdates(ctx context.Context, _ *env) CheckResult {
+func checkUpdates(ctx context.Context, e *env) CheckResult {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	client := update.NewClient(5 * time.Second)
 	rs, err := client.Releases(ctx)
 	var rl *update.RateLimitError
 	var st *update.StatusError
+	var ie *update.InsecureURLError
 	switch {
+	case errors.As(err, &ie):
+		return CheckResult{ui.StatusWarn, "insecure release source", ie.Error()}
 	case errors.As(err, &rl):
 		return CheckResult{ui.StatusWarn, "GitHub rate limit reached", "set GITHUB_TOKEN, or wait an hour"}
 	case errors.As(err, &st):
@@ -241,17 +262,47 @@ func checkUpdates(ctx context.Context, _ *env) CheckResult {
 	case err != nil:
 		return CheckResult{ui.StatusWarn, "unreachable", "offline? use a mirror: " + update.EnvDownloadBase + "=… ngitool update --version vX.Y.Z"}
 	}
-	latest, ok := update.Latest(rs, false)
+	return updateVerdict(rs, e)
+}
+
+// updateVerdict reads the release list the way `ngitool update` would:
+// the configured channel, a prerelease build following prereleases, and a
+// pinned version.
+func updateVerdict(rs []update.Release, e *env) CheckResult {
+	var channelPre bool
+	pinned, cfgPath := "", "/etc/ngitool/config.json"
+	if e != nil {
+		cfgPath = e.paths.Config
+		if cfg, err := state.LoadConfig(e.paths); err == nil {
+			channelPre, pinned = cfg.Channel == "prerelease", cfg.Pinned
+		}
+	}
+	channel := "stable"
+	if channelPre {
+		channel = "prerelease"
+	}
+	latest, ok := update.Pick(rs, channelPre, version.Version)
 	if !ok {
-		return CheckResult{Status: ui.StatusOK, Detail: "reachable, no releases yet"}
+		if len(rs) == 0 {
+			return CheckResult{Status: ui.StatusOK, Detail: "reachable, no releases yet"}
+		}
+		return CheckResult{ui.StatusWarn, fmt.Sprintf("%d %s, all prereleases (channel %s)", len(rs), either(len(rs), "release", "releases"), channel),
+			"follow them: ngitool update --prerelease, or set \"channel\": \"prerelease\" in " + cfgPath}
 	}
 	if version.IsDev() {
 		return CheckResult{Status: ui.StatusOK, Detail: "reachable, latest " + latest.Tag + " (this is a dev build)"}
 	}
+	if pinned != "" {
+		return CheckResult{Status: ui.StatusOK, Detail: "pinned to " + pinned + " (latest " + latest.Tag + "; a plain ngitool update clears the pin)"}
+	}
 	if version.Compare(latest.Tag, version.Version) > 0 {
 		return CheckResult{ui.StatusWarn, "update available: " + latest.Tag, "ngitool update"}
 	}
-	return CheckResult{Status: ui.StatusOK, Detail: "up to date (" + latest.Tag + ")"}
+	detail := "up to date (" + latest.Tag + ")"
+	if update.IsPre(latest) {
+		detail += ", following prereleases"
+	}
+	return CheckResult{Status: ui.StatusOK, Detail: detail}
 }
 
 func firstLine(s string) string {
@@ -327,8 +378,8 @@ func checkConfigs(ctx context.Context, e *env) CheckResult {
 	return CheckResult{Status: ui.StatusOK, Detail: fmt.Sprintf("%d valid", tested)}
 }
 
-// checkApps is DOCK-07 and DOCK-10: a linked app started without its
-// override, or whose files are gone.
+// checkApps is DOCK-07 and DOCK-10: an attached service off its network,
+// NgiTool's network lines gone from a compose file, or files gone.
 func checkApps(ctx context.Context, e *env) CheckResult {
 	st, err := model.Load(e.paths)
 	if err != nil {
@@ -341,20 +392,46 @@ func checkApps(ctx context.Context, e *env) CheckResult {
 	if err != nil {
 		return CheckResult{ui.StatusWarn, fmt.Sprintf("%d linked; container state unknown: %s", len(st.Apps), firstLine(err.Error())), "check the Docker lines above"}
 	}
-	var detached, missing []string
+	var detached, lines, missing, other []string
 	for _, a := range st.Apps {
-		switch compose.Check(a, ctrs).Status {
+		d := compose.Check(a, ctrs)
+		switch d.Status {
 		case compose.NetDetached:
 			detached = append(detached, a.Name)
+		case compose.NetLines:
+			lines = append(lines, a.Name)
 		case compose.NetMissing:
 			missing = append(missing, a.Name)
+		case compose.NetOK:
+			if d.Note != "" {
+				other = append(other, a.Name)
+			}
 		}
+	}
+	// Every problem in one line: a detached app must not hide a missing one.
+	var parts, fixes []string
+	if len(detached) > 0 {
+		parts = append(parts, strings.Join(detached, ", ")+": "+compose.DetachedWhy)
+		fixes = append(fixes, "ngitool app fix "+detached[0])
+	}
+	if len(lines) > 0 {
+		parts = append(parts, strings.Join(lines, ", ")+": "+compose.LinesWhy+" (DOCK-07)")
+		fixes = append(fixes, "ngitool app fix "+lines[0])
+	}
+	if len(missing) > 0 {
+		parts = append(parts, strings.Join(missing, ", ")+": compose files are gone (DOCK-10)")
+		fixes = append(fixes, "ngitool app show "+missing[0])
+	}
+	if len(other) > 0 {
+		parts = append(parts, strings.Join(other, ", ")+": other compose files, still on the network (routes work)")
 	}
 	switch {
 	case len(detached) > 0:
-		return CheckResult{ui.StatusFail, strings.Join(detached, ", ") + " " + compose.DetachedWhy + " (DOCK-07)", "ngitool app fix " + detached[0]}
-	case len(missing) > 0:
-		return CheckResult{ui.StatusWarn, strings.Join(missing, ", ") + ": compose files are gone (DOCK-10)", "ngitool app show " + missing[0]}
+		return CheckResult{ui.StatusFail, strings.Join(parts, "; "), strings.Join(fixes, " · ")}
+	case len(missing) > 0 || len(lines) > 0:
+		return CheckResult{ui.StatusWarn, strings.Join(parts, "; "), strings.Join(fixes, " · ")}
+	case len(other) > 0:
+		return CheckResult{ui.StatusOK, fmt.Sprintf("%d linked, none detached; ", len(st.Apps)) + strings.Join(parts, "; "), ""}
 	}
 	return CheckResult{Status: ui.StatusOK, Detail: fmt.Sprintf("%d linked, none detached", len(st.Apps))}
 }

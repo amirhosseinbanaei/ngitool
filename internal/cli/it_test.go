@@ -156,7 +156,8 @@ func TestIntegrationProxyAndBalance(t *testing.T) {
 		t.Errorf("stopped b1 answered: %v", after)
 	}
 
-	out := ngt(ExitOK, "pool", "check", "it_example_com", "--json")
+	// b1 is down: pool check reports it and exits 1 (since the 2026-11-08 review).
+	out := ngt(ExitFail, "pool", "check", "it_example_com", "--json")
 	var checks []memberCheck
 	if err := json.Unmarshal([]byte(out), &checks); err != nil || len(checks) != 3 {
 		t.Fatalf("pool check --json: %v\n%s", err, out)

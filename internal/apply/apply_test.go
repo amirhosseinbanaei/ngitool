@@ -230,7 +230,7 @@ func TestBindFailureInTheLogIsAReloadFailure(t *testing.T) {
 	f := newFixture(t)
 	d := f.deps()
 	d.Logs = func(context.Context, time.Time) string {
-		return "2026/10/01 [emerg] 1#1: bind() to 0.0.0.0:8443 failed (98: Address in use)"
+		return "2026/10/01 12:00:01 [emerg] 1#1: bind() to 0.0.0.0:8443 failed (98: Address in use)"
 	}
 	n := f.next("app.example.com", "container:web-1:3000")
 	_, err := Run(context.Background(), d, Change{Report: f.rep, Instance: f.in, Before: f.st, Next: n}, Opts{Yes: true})

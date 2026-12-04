@@ -63,8 +63,13 @@ func (s Store) Load(v any) (from int, err error) {
 	return from, json.Unmarshal(b, v)
 }
 
-// Save writes v atomically with the current schema number.
+// Save writes v atomically with the current schema number. When the file
+// on disk is still on an older schema (Load migrated it in memory), the
+// original is kept first as <file>.schema-N.bak, once.
 func (s Store) Save(v any) error {
+	if err := s.keepOlder(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -89,14 +94,27 @@ func (s Store) Migrate(v any) (migrated bool, err error) {
 	if err != nil || from < 0 || from == s.Schema {
 		return false, err
 	}
+	return true, s.Save(v)
+}
+
+func (s Store) keepOlder() error {
 	orig, err := os.ReadFile(s.Path)
 	if err != nil {
-		return false, err
+		return nil
 	}
-	if err := WriteFile(fmt.Sprintf("%s.schema-%d.bak", s.Path, from), orig, FileMode); err != nil {
-		return false, err
+	doc := map[string]any{}
+	if json.Unmarshal(trimBOM(orig), &doc) != nil {
+		return nil
 	}
-	return true, s.Save(v)
+	from := schemaOf(doc)
+	if from >= s.Schema {
+		return nil
+	}
+	bak := fmt.Sprintf("%s.schema-%d.bak", s.Path, from)
+	if _, err := os.Stat(bak); err == nil {
+		return nil
+	}
+	return WriteFile(bak, orig, FileMode)
 }
 
 func schemaOf(doc map[string]any) int {

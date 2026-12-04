@@ -16,7 +16,7 @@ Examples use `/srv/nginx-edge` for the directory. Use yours.
 | Upstreams | `set $upstream app:3000; proxy_pass http://$upstream;` | `upstream ngt_<pool> { server app:3000 resolve; }` (nginx ≥ 1.27.3), same targets |
 | Certificates | `edge.json` certs | registered in state with the same files |
 | Domains | `edge.json` domains with Cloudflare zone ids | state domains, same zone ids |
-| Apps | `apps/<name>/compose.yaml` symlinks, `apps/<name>/edge.override.yaml` | linked apps with the same compose files; the override moves to `/var/lib/ngitool/overrides/<app>.yaml` with the same network and aliases |
+| Apps | `apps/<name>/compose.yaml` symlinks, `apps/<name>/edge.override.yaml` | linked apps with the same compose files; each keeps its `edge.override.yaml` as the last `-f` until `ngitool app inline` writes the same network and aliases into the project's compose file (marked `# ngitool`) and deletes it |
 | Hand-written files | `conf/sites/00-default.conf`, any file without `# Managed by edge` | left in place, untouched, still included |
 | Cloudflare token | `secrets/cloudflare.ini` | used in place; never copied, never printed |
 | Containers | compose project `edge` | the same project, the same containers |
@@ -37,7 +37,7 @@ The copy contains private keys and the Cloudflare token: keep it root-only
 ## 2. Install NgiTool
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/amirhosseinbanaei/NgiTool/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/amirhosseinbanaei/ngitool/main/install.sh | sh
 ngitool doctor
 ```
 
@@ -86,7 +86,8 @@ It runs the same checks, asks once, and then:
    reloads the running nginx, and requests every route through it;
 3. records the stack, routes, pools, certificates, domains and apps in
    `state.json`;
-4. writes each app's override to `/var/lib/ngitool/overrides/<app>.yaml`;
+4. keeps each app's `apps/<app>/edge.override.yaml` as its legacy override
+   (still passed as the last `-f`, so nothing changes for the containers);
 5. marks the directory (`.ngitool-edge`) and renames `edge.json` to
    `edge.json.migrated`, so the old CLI cannot regenerate files over
    NgiTool's.
@@ -104,20 +105,27 @@ ngitool app ls               # linked apps; see below for "detached"
 curl -sI https://example.com # each of your hosts
 ```
 
-### Apps started with the legacy override
+### Move the app overrides into the projects (`app inline`)
 
-An app the old CLI attached to the edge network was started with
-`-f apps/<app>/edge.override.yaml`. Its containers' `config_files` label
-still names that file, so NgiTool's drift check reports it **detached**
-until it is recreated once through NgiTool:
+An app the old CLI attached to the edge network runs with
+`-f apps/<app>/edge.override.yaml`; NgiTool keeps passing that file until you
+move its lines into the project's own compose file. Then a plain
+`docker compose up -d` in the project keeps the service on the edge network
+(before, it dropped the service off it and its routes answered 502):
 
 ```bash
-ngitool app up <app>      # for every app the migration listed (MIG-04)
-ngitool app ls            # all ok
+ngitool app inline --all --dry-run   # every diff, nothing written (MIG-04)
+ngitool app inline --all             # asks per file; --yes off a terminal
+ngitool doctor                       # "Compose overrides: none"
 ```
 
-The containers keep the same network and alias, so routes keep working in
-between; only the label is stale.
+For each app it reads the override's networks and aliases (the key, e.g.
+`nginx_edge`, is kept), writes them into the compose file that defines the
+service's `image:` or `build:` as lines ending in `# ngitool`, validates the
+project with `docker compose config -q` before and after, keeps the original
+in `/var/lib/ngitool/compose-backups/<app>/` and deletes the override only
+after that check passed. Nothing is recreated: the containers are on the
+network already. Commit the compose file change in each project.
 
 ## 6. Remove the old command
 
@@ -158,8 +166,10 @@ cp -a $B/edge.json /srv/nginx-edge/edge.json
 docker compose -p edge --project-directory /srv/nginx-edge exec nginx nginx -c /etc/nginx/edge/nginx.conf -s reload
 ```
 
-Apps recreated through `ngitool app up` keep their network and alias; run
-`edge app up <app>` to give them the legacy override again.
+Apps inlined with `ngitool app inline` keep their network and alias through
+the lines in their compose file; copy the override back from
+`/var/lib/ngitool/compose-backups/<app>/` and run `edge app up <app>` to use
+the legacy override again.
 
 ## Commands, old and new
 

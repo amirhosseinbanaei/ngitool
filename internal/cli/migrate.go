@@ -50,8 +50,9 @@ func migrateEdgeCmd(e *env) *cobra.Command {
 		Short: "import an nginx-edge directory; --dry-run proves the result is equivalent",
 		Long: "Maps edge.json's sites and paths to routes (app → a service of a linked app, container, port → host\n" +
 			"port, static → www folder), registers its certificates with their files (nothing is reissued), keeps the\n" +
-			"domains' Cloudflare zones, links apps/ with the same compose files and moves each edge.override.yaml to\n" +
-			"/var/lib/ngitool/overrides/. Hand-written files stay. The token is used in place, never copied.\n\n" +
+			"domains' Cloudflare zones, links apps/ with the same compose files, each keeping its edge.override.yaml\n" +
+			"as its last -f until `ngitool app inline` moves those lines into the project's compose file. Hand-written\n" +
+			"files stay. The token is used in place, never copied.\n\n" +
 			"--dry-run renders NgiTool's files into a scratch copy of conf/, runs nginx -t on it with the stack's image\n" +
 			"and mounts, compares servers, locations, upstream targets and certificate paths with the current config,\n" +
 			"and ends with \"safe to migrate\" or \"N blockers\". The real run backs up conf/ and edge.json, rewrites the\n" +
@@ -105,7 +106,7 @@ func (e *env) migrateEdge(cmd *cobra.Command, o *migrateOpts, dir string) error 
 	if in != nil && in.Project != "" {
 		project = in.Project
 	}
-	opts := migrate.Options{Instance: id, Project: project, OverrideDir: e.paths.Overrides, ProjectOf: projectOf, Now: time.Now()}
+	opts := migrate.Options{Instance: id, Project: project, ProjectOf: projectOf, Now: time.Now()}
 	p := migrate.Map(l, st, opts)
 	env := migrate.Env{Report: rep, Instance: in, Image: edge.Image(dir), Run: edgeRunner}
 	if in != nil {
@@ -159,7 +160,7 @@ func (e *env) migrateEdge(cmd *cobra.Command, o *migrateOpts, dir string) error 
 		return errors.New("the stack's nginx container was not found — start it first (docker compose up -d in " + dir + "), then migrate")
 	}
 	backup := filepath.Join(e.paths.Backups, "migrate-"+time.Now().UTC().Format("20060102T150405Z"))
-	ui.Explain("writes NgiTool's files over the legacy ones ("+strconv.Itoa(len(p.Legacy))+" files), registers the routes, certificates, domains and apps in state.json, moves the app overrides to "+e.paths.Overrides,
+	ui.Explain("writes NgiTool's files over the legacy ones ("+strconv.Itoa(len(p.Legacy))+" files), registers the routes, certificates, domains and apps in state.json (each app keeps its edge.override.yaml until ngitool app inline)",
 		"nginx of "+dir+" (tested, reloaded, every route probed); hand-written files and the token stay; edge.json is renamed edge.json.migrated",
 		"ngitool rollback "+id+" puts the old files back; a full copy of conf/ and edge.json is kept in "+backup)
 	if ok, err := ui.Sure(e.yes, "Migrate "+dir+" to NgiTool?", ""); err != nil || !ok {
@@ -197,15 +198,9 @@ func (e *env) migrateEdge(cmd *cobra.Command, o *migrateOpts, dir string) error 
 	if err != nil {
 		return err
 	}
-	// After nginx took it: overrides, the marker, edge.json out of the way.
-	st, _ = model.Load(e.paths)
-	for _, name := range p.Apps {
-		if a := st.App(name); a != nil && a.NeedsOverride() {
-			if err := state.WriteFile(a.Override, []byte(compose.RenderOverride(*a)), state.FileMode); err != nil {
-				ui.Warning("override of " + name + ": " + err.Error())
-			}
-		}
-	}
+	// After nginx took it: the marker, edge.json out of the way. Each app
+	// keeps apps/<app>/edge.override.yaml as its last -f until `ngitool app
+	// inline` moves those lines into the project's compose file (MIG-04).
 	_ = edge.WriteMarker(dir)
 	if _, err := os.Stat(filepath.Join(dir, "edge.json")); err == nil {
 		_ = os.Rename(filepath.Join(dir, "edge.json"), filepath.Join(dir, "edge.json.migrated"))
