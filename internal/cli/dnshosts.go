@@ -122,7 +122,11 @@ func dnsReminder(names []string, dns, mode, ip string) {
 	case dns == dnshost.Cloudflare && mode == model.DNSOnly:
 		cloud = ", DNS only (grey cloud)"
 	}
-	ui.Hint("DNS: " + strings.Join(names, " and ") + " need an A record → " + target + cloud + " " + where + " — NgiTool does not change DNS")
+	need := " needs"
+	if len(names) > 1 {
+		need = " need"
+	}
+	ui.Hint("DNS: " + strings.Join(names, " and ") + need + " an A record → " + target + cloud + " " + where + " — NgiTool does not change DNS")
 }
 
 // originSteps prints how to make an Origin CA certificate in Cloudflare's

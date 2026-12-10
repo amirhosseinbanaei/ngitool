@@ -3,6 +3,33 @@
 All notable changes to NgiTool. Versions follow [semantic versioning](https://semver.org);
 `ngitool update` installs them from GitHub Releases.
 
+## v1.0.0-test.5 — 2026-12-10
+
+### Added
+
+- **`ngitool route www <host> [serve|redirect|off]`** changes what
+  `www.<host>` does on an existing route and nothing else: serve the site
+  on both names, answer `www.<host>` with a 301 to `<host>`, or stop
+  answering it. When the route's certificate does not cover `www.<host>`
+  it offers one that does, or issues a new one (`--issue letsencrypt`,
+  `--cert NAME` off a terminal), and says when the old certificate is left
+  unused. In the dashboard: select a route, `/www`.
+- **Redirect www to the bare domain.** `route add` and `route edit` take
+  `--www-redirect` next to `--www` and `--no-www`; the rendered config
+  gives `www.<host>` its own server on 443 and 80 that redirects to
+  `<host>`, keeping the path and query.
+
+### Fixed
+
+- `route add` and `route edit` now ask about `www.<host>` for a domain's
+  own name. The question used to come after the certificate and was
+  skipped whenever that certificate covered only `<host>` — which is every
+  Let's Encrypt certificate issued for one name — and when the wizard had
+  just issued one. It now comes before the certificate, so a new
+  certificate covers both names, and on `edit` it is asked whenever www is
+  on, so it can be turned off.
+- The DNS reminder says "needs" for one name.
+
 ## v1.0.0-test.4 — 2026-12-04
 
 NgiTool no longer needs, or keeps, any DNS credentials. You create DNS

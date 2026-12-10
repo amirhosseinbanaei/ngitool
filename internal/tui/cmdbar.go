@@ -40,6 +40,7 @@ func commandList() []command {
 		{"inline", "", "move the selected app's old override into its compose file"},
 		{"enable", "", "serve the selected route again"},
 		{"disable", "", "stop serving the selected route"},
+		{"www", "[serve|redirect|off]", "www.<host> of the selected route's site"},
 		{"renew", "", "renew the selected certificate"},
 		{"lookup", "", "look up every domain's name servers now"},
 		{"reload", "", "nginx -t, then reload (the selection's instance)"},
@@ -415,6 +416,27 @@ func (m Model) run(p parsed) (Model, tea.Cmd, error) {
 		return m, nil, fmt.Errorf("unknown option %s; /rebuild [--no-cache]", p.rest)
 	case "enable", "disable":
 		return routeAct(p.cmd.name)
+	case "www":
+		it := m.selected()
+		if m.section != secRoutes || it == nil {
+			return m, nil, errors.New("select a route first (2 opens Routes)")
+		}
+		r := m.route(it.key)
+		if r == nil {
+			return m, nil, errors.New("select a route first (2 opens Routes)")
+		}
+		args := []string{"route", "www", r.Host}
+		if p.rest != "" {
+			switch p.rest {
+			case "serve", "redirect", "off":
+			default:
+				return m, nil, fmt.Errorf("unknown mode %s; /www [serve|redirect|off]", p.rest)
+			}
+			args = append(args, p.rest)
+		}
+		m.closeBar()
+		next, cmd := m.launch(action{args: args, write: true})
+		return next.(Model), cmd, nil
 	case "renew":
 		it := m.selected()
 		args := []string{"cert", "renew"}

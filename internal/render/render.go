@@ -337,6 +337,10 @@ func (r *renderer) host(host string, routes []model.Route) error {
 		}
 	}
 	names := strings.Join(lead.Names(), " ")
+	wwwTo := "" // www.<host> when it only redirects to host (RP-01)
+	if lead.Path == "" && lead.WWWMode() == model.WWWToApex {
+		names, wwwTo = host, "www."+host
+	}
 	incl := append([]string{}, r.f.EdgeExtras...)
 	incl = append(incl, path.Join(locDir, "*.conf"))
 	port := func(p int, extra string) []string {
@@ -395,6 +399,28 @@ func (r *renderer) host(host string, routes []model.Route) error {
 		s := srv{Names: names, Listens: port(r.f.HTTPPort, ""), Resolver: resolver, Body: body, Includes: withACME(incl, r.f.EdgeACME), Extra: extraOf(whole)}
 		s.HTTP2 = grpc && r.f.HTTP2Directive
 		servers = append(servers, s)
+	}
+	if wwwTo != "" {
+		// www.<host> only answers with a redirect to host: on 443 with the
+		// route's certificate (it covers www.<host>), and on port 80 straight
+		// to the scheme host is served on. ACME challenges still pass, so a
+		// Let's Encrypt certificate for both names renews.
+		to := func(scheme string) string {
+			return "    location / { return 301 " + scheme + "://" + host + "$request_uri; }"
+		}
+		acme := withACME(nil, r.f.EdgeACME)
+		plain := "http"
+		if t := lead.TLS; t != nil {
+			main := servers[0]
+			servers = append(servers, srv{Note: wwwTo + " redirects to " + host + " (www: redirect).",
+				Names: wwwTo, Cert: t.Cert, Key: t.Key, AOP: main.AOP, AOPCert: main.AOPCert, HSTS: main.HSTS,
+				Listens: main.Listens, HTTP2: main.HTTP2, Body: to("https"), Includes: acme})
+			if lead.HTTP != model.HTTPServe {
+				plain = "https"
+			}
+		}
+		servers = append(servers, srv{Note: wwwTo + " on port " + strconv.Itoa(r.f.HTTPPort) + " redirects to " + plain + "://" + host + ".",
+			Names: wwwTo, Listens: port(r.f.HTTPPort, ""), Body: to(plain), Includes: acme})
 	}
 	data := map[string]any{"Host": host, "Desc": desc, "Servers": servers}
 	return r.add(path.Join(l.Servers, host+".conf"), "route:"+host, "server.conf.tmpl", data)

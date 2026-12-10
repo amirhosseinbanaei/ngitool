@@ -280,7 +280,7 @@ func dashRoute(st *model.State, rep *discover.Report, h *apply.Health, r model.R
 	p := st.Pool(r.Pool)
 	pr, ok := h.Routes[r.ID]
 	tr := tui.Route{ID: r.ID, Host: r.Host, Path: r.Path, Instance: r.Instance, Pool: r.Pool, Target: model.Describe(p),
-		Enabled: r.Enabled, WWW: r.WWW, HTTP: r.HTTP, DNS: r.DNS, Health: dashHealth(pr, ok, now), Members: dashMembers(h, p)}
+		Enabled: r.Enabled, WWW: r.WWW, WWWRedirect: r.WWWRedirect, HTTP: r.HTTP, DNS: r.DNS, Health: dashHealth(pr, ok, now), Members: dashMembers(h, p)}
 	if p != nil {
 		tr.Method = p.MethodText()
 		for _, mb := range p.Members {

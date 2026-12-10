@@ -231,9 +231,27 @@ ngitool route add example.com/blog --to service:blog/web:3000 --strip
 # Apex + www and larger uploads (WebSockets pass through by default)
 ngitool route add example.com --www --to app:site/web:3000 --body-size 500m
 
+# www.example.com answers with a 301 to example.com instead
+ngitool route add example.com --www-redirect --to app:site/web:3000
+
 # Preview without writing anything
 ngitool route add test.example.com --to port:9000 --dry-run
 ```
+
+**www of a site.** `route add` and `route edit` ask what `www.<host>` does
+for a domain's own name, before the certificate, so a new certificate covers
+both names. `route www` changes only that, for any route:
+
+```bash
+ngitool route www example.com serve                         # the site on example.com and www.example.com
+ngitool route www example.com redirect --issue letsencrypt  # www → 301 → example.com, new certificate for both
+ngitool route www example.com off                           # www.example.com is no longer answered
+```
+
+`serve` and `redirect` need a certificate that covers `www.<host>`: the
+route's own, another one on the instance (`--cert NAME`), or a new one
+(`--issue`; make the `www` DNS record first, Let's Encrypt checks it). In the
+dashboard, select the route and type `/www`.
 
 **Change or remove.**
 
@@ -468,7 +486,7 @@ ngitool route add api.example.com --to container:api1:80 --to container:api2:80 
 
 | Area | Commands |
 |---|---|
-| Routes | `route add\|ls\|edit\|enable\|disable\|rm`, `rm [host[/path]]` (`--domain`, `--app`, `--cert`, `--www`), `reset` |
+| Routes | `route add\|ls\|edit\|www\|enable\|disable\|rm`, `rm [host[/path]]` (`--domain`, `--app`, `--cert`, `--www`), `reset` |
 | Pools | `pool ls\|show\|check\|drain\|undrain\|switch\|rm`, `pool member add\|rm\|weight\|backup` |
 | Apps | `app link\|scan\|ls\|show`, `app up\|restart\|recreate\|rebuild\|pull\|stop\|down\|logs\|ps`, `app attach\|detach\|fix\|inline\|unlink` |
 | Edge stack | `edge init\|up\|down\|restart\|status\|logs\|cf-sync\|upgrade-assets`, `www ls\|rm` |

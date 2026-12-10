@@ -266,10 +266,13 @@ type Route struct {
 	Instance string `json:"instance"`
 	Host     string `json:"host"`
 	Path     string `json:"path,omitempty"` // "" is the whole host
-	WWW      bool   `json:"www,omitempty"`  // also serve www.<host> (RP-01)
-	Pool     string `json:"pool"`
-	Enabled  bool   `json:"enabled"`
-	HTTP     string `json:"http"` // redirect or serve (RP-17)
+	WWW      bool   `json:"www,omitempty"`  // also answer www.<host> (RP-01)
+	// WWWRedirect: www.<host> answers with a 301 to <host> instead of
+	// serving the site itself. Only with WWW.
+	WWWRedirect bool   `json:"wwwRedirect,omitempty"`
+	Pool        string `json:"pool"`
+	Enabled     bool   `json:"enabled"`
+	HTTP        string `json:"http"` // redirect or serve (RP-17)
 	// DNS is how the host's record is set at the domain's DNS host, as the
 	// user said: proxied (Cloudflare's orange cloud) or dns-only. NgiTool
 	// never changes DNS records; this only chooses the certificate.
@@ -284,7 +287,46 @@ type Route struct {
 // RouteID is host or host/path.
 func RouteID(host, path string) string { return host + path }
 
-// Names are the server_name values of the route's server.
+// What www.<host> does (RP-01): route www and route add's --www flags.
+const (
+	WWWOff      = "off"      // not answered
+	WWWServe    = "serve"    // the site on both names
+	WWWToApex   = "redirect" // www.<host> answers 301 → <host>
+	wwwModeList = "serve, redirect or off"
+)
+
+// WWWMode is what www.<host> does: WWWOff, WWWServe or WWWToApex.
+func (r Route) WWWMode() string {
+	switch {
+	case !r.WWW:
+		return WWWOff
+	case r.WWWRedirect:
+		return WWWToApex
+	}
+	return WWWServe
+}
+
+// SetWWW sets what www.<host> does; mode is a WWWMode value.
+func (r *Route) SetWWW(mode string) {
+	r.WWW, r.WWWRedirect = mode == WWWServe || mode == WWWToApex, mode == WWWToApex
+}
+
+// ParseWWW reads a www mode as typed: serve (on, both), redirect, or off
+// (none, no).
+func ParseWWW(v string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "serve", "on", "both", "yes":
+		return WWWServe, nil
+	case "redirect", "to-apex":
+		return WWWToApex, nil
+	case "off", "none", "no":
+		return WWWOff, nil
+	}
+	return "", fmt.Errorf("www is %s, not %q", wwwModeList, v)
+}
+
+// Names are every name the route answers: <host>, and www.<host> when it
+// is served or redirected. The certificate must cover all of them.
 func (r Route) Names() []string {
 	if r.WWW {
 		return []string{r.Host, "www." + r.Host}

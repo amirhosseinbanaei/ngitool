@@ -25,12 +25,12 @@ func routeCmd(e *env) *cobra.Command {
 	c := &cobra.Command{
 		Use:         "route",
 		Short:       "send a host or path to containers, services or ports",
-		Long:        "add      the wizard: instance, hostname, targets, method, certificate, http mode\nls       every route, grouped by instance and host\ncheck    probe every route now; exit 1 on 502/503/504\nrm      remove a route (shows what goes with it first)\nenable   put a disabled route back\ndisable  stop serving a route but keep it in state\nedit     re-run the wizard with the route's answers filled in",
-		Annotations: map[string]string{annGroup: "routes", annSynopsis: "route add|ls|edit|rm|…"},
+		Long:        "add      the wizard: instance, hostname, targets, method, certificate, http mode\nls       every route, grouped by instance and host\ncheck    probe every route now; exit 1 on 502/503/504\nrm      remove a route (shows what goes with it first)\nenable   put a disabled route back\ndisable  stop serving a route but keep it in state\nedit     re-run the wizard with the route's answers filled in\nwww      www.<host> of a site: serve it, redirect it to <host>, or off",
+		Annotations: map[string]string{annGroup: "routes", annSynopsis: "route add|ls|edit|www|rm|…"},
 		Args:        noArgs,
 		RunE:        func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	c.AddCommand(routeAddCmd(e, false), routeLsCmd(e), routeCheckCmd(e), routeRmCmd(e), routeToggleCmd(e, true), routeToggleCmd(e, false), routeAddCmd(e, true))
+	c.AddCommand(routeAddCmd(e, false), routeLsCmd(e), routeCheckCmd(e), routeRmCmd(e), routeToggleCmd(e, true), routeToggleCmd(e, false), routeAddCmd(e, true), routeWWWCmd(e))
 	return c
 }
 
@@ -42,6 +42,7 @@ type routeOpts struct {
 	upstreamSNI, upstreamCA, scheme                                 string
 	to, headers                                                     []string
 	consistent, httpOnly, www, noWWW, noWebsocket, noBuffering      bool
+	wwwRedirect                                                     bool
 	strip, noStrip, upstreamVerify, connect, advanced               bool
 	keepalive                                                       int
 	dns, dnsHost, account                                           string
@@ -100,8 +101,9 @@ func routeAddCmd(e *env, edit bool) *cobra.Command {
 	_ = fl.MarkDeprecated("account", "NgiTool keeps no DNS accounts any more: use --dns-host")
 	fl.BoolVar(&o.httpOnly, "http-only", false, "no certificate: serve plain HTTP")
 	fl.StringVar(&o.http, "http", "", "port 80 with a certificate: redirect (default) or serve (RP-17)")
-	fl.BoolVar(&o.www, "www", false, "also serve www.<host> (RP-01)")
-	fl.BoolVar(&o.noWWW, "no-www", false, "do not serve www.<host>")
+	fl.BoolVar(&o.www, "www", false, "also serve the site on www.<host> (RP-01)")
+	fl.BoolVar(&o.wwwRedirect, "www-redirect", false, "answer www.<host> with a redirect to <host> (RP-01)")
+	fl.BoolVar(&o.noWWW, "no-www", false, "do not answer www.<host>")
 	fl.BoolVar(&o.strip, "strip", false, "path routes: strip the path before proxying (RP-23)")
 	fl.BoolVar(&o.noStrip, "no-strip", false, "path routes: keep the path")
 	fl.BoolVar(&o.noWebsocket, "no-websocket", false, "do not pass WebSocket upgrades (RP-08)")
@@ -201,8 +203,12 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 		return err
 	}
 
-	// the domain's DNS host, then f–g. certificate and http mode
+	// the domain's DNS host, www.<host> (before the certificate, so a new
+	// one covers it), then f–g. certificate and http mode
 	if err := e.wizardDNS(cmd, o, st, in, d); err != nil {
+		return err
+	}
+	if err := wizardWWW(cmd, o, st, d); err != nil {
 		return err
 	}
 	if err := e.wizardTLS(cmd, o, st, in, d); err != nil {
@@ -238,7 +244,14 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 	if edit {
 		summary = "route edit " + d.route.ID
 	}
-	_, err = e.change(ctx, rep, in, o.txFlags, summary, []string{d.route.ID}, func(next *model.State) error {
+	return e.commitDraft(ctx, rep, in, o.txFlags, summary, d, edit)
+}
+
+// commitDraft runs the transaction for a drafted route: the domain and
+// any certificate the wizard issued go into state with it; when it does
+// not happen, a certificate issued for it is deleted again.
+func (e *env) commitDraft(ctx context.Context, rep *discover.Report, in *discover.Instance, tx txFlags, summary string, d *draft, edit bool) error {
+	_, err := e.change(ctx, rep, in, tx, summary, []string{d.route.ID}, func(next *model.State) error {
 		if d.route.Path == "" && d.dnsHost != "" {
 			recordDomain(next, d.zoneName, d.dnsHost, in.ID)
 		}
@@ -254,7 +267,7 @@ func (e *env) routeAdd(cmd *cobra.Command, o *routeOpts, target string, edit boo
 		}
 		return d.applyTo(next, rep, edit)
 	})
-	if err != nil || o.dryRun {
+	if err != nil || tx.dryRun {
 		if d.issued != nil {
 			// commitOrCleanup: the route did not happen, the certificate goes
 			if rerr := e.removeCertFiles(ctx, d.home, *d.issued); rerr != nil {
@@ -528,17 +541,12 @@ func specOf(m model.Member) string {
 	return m.Label()
 }
 
-// wizardTLS is steps f and g, plus apex + www (RP-01). A certificate can
+// wizardTLS is steps f and g. A certificate can
 // be one found on the instance, one NgiTool issued, or a new one: issued
 // right here, before the transaction, so nginx -t sees its files.
 func (e *env) wizardTLS(cmd *cobra.Command, o *routeOpts, st *model.State, in *discover.Instance, d *draft) error {
-	fl := cmd.Flags()
 	r := &d.route
 	names := r.Names()
-	if fl.Changed("www") || fl.Changed("no-www") {
-		r.WWW = o.www && !o.noWWW
-		names = r.Names()
-	}
 	cands := e.certCands(st, in)
 	switch {
 	case o.httpOnly:
@@ -559,6 +567,12 @@ func (e *env) wizardTLS(cmd *cobra.Command, o *routeOpts, st *model.State, in *d
 		}
 		r.TLS = &found.TLS
 	case cmd.Name() == "edit" && !ui.CanPrompt():
+		// keep the certificate; one that no longer covers every name is
+		// swapped for the one candidate that does, else RP-18 says so
+		if cover := covering(cands, names); r.TLS != nil && !tlsCovers(cands, r.TLS, names) && len(cover) == 1 {
+			r.TLS = &cover[0].TLS
+			ui.Info("certificate " + r.TLS.Name + " covers " + strings.Join(names, ", "))
+		}
 	default:
 		if cmd.Name() != "edit" {
 			ok, err := e.zoneCertForRoute(cmd.Context(), o, st, in, d)
@@ -592,7 +606,7 @@ func (e *env) wizardTLS(cmd *cobra.Command, o *routeOpts, st *model.State, in *d
 				ui.Option{Value: "", Label: "HTTP only", Hint: "no certificate on this route"})
 			def := ""
 			switch {
-			case r.TLS != nil:
+			case r.TLS != nil && tlsCovers(cands, r.TLS, names):
 				def = r.TLS.Cert
 			case len(cover) > 0:
 				def = cover[0].Cert
@@ -616,15 +630,6 @@ func (e *env) wizardTLS(cmd *cobra.Command, o *routeOpts, st *model.State, in *d
 				}
 			}
 		}
-	}
-	// RP-01: an apex host can serve www too.
-	if r.Path == "" && strings.Count(r.Host, ".") == 1 && !fl.Changed("www") && !fl.Changed("no-www") && ui.CanPrompt() && (d.issued == nil || d.zone != nil) &&
-		(r.TLS == nil || model.Covers(r.TLS.Names, "www."+r.Host)) {
-		yes, err := ui.Confirm("Also serve www."+r.Host+"?", "both names on one server (RP-01)", r.WWW)
-		if err != nil {
-			return err
-		}
-		r.WWW = yes
 	}
 	switch {
 	case r.TLS == nil:
@@ -1045,8 +1050,12 @@ func printRoutePlan(d *draft, in *discover.Instance, edit bool) {
 	if edit {
 		title = "Change route"
 	}
+	name := ui.Bold(strings.Join(r.Names(), " ")) + r.Path
+	if r.Path == "" && r.WWWMode() == model.WWWToApex {
+		name = ui.Bold(r.Host) + ui.Muted("  www."+r.Host+" redirects here")
+	}
 	pairs := [][2]string{
-		{"Route", ui.Bold(strings.Join(r.Names(), " ")) + r.Path},
+		{"Route", name},
 		{"Instance", in.Name + ui.Muted("  "+in.ID)},
 	}
 	switch {
@@ -1236,8 +1245,11 @@ func routeTree(st *model.State, h *apply.Health, instance string) ui.Node {
 		} else {
 			hn.Hint = "http only"
 		}
-		if lead.WWW {
+		switch lead.WWWMode() {
+		case model.WWWServe:
 			hn.Label += ui.Muted(" + www")
+		case model.WWWToApex:
+			hn.Label += ui.Muted(" + www (redirect)")
 		}
 		for _, r := range rs {
 			p := firstNonEmpty(r.Path, "/")

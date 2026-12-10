@@ -50,6 +50,7 @@ var menuItems = []MenuItem{
 	{Group: "routes", Label: "List routes", Hint: "by instance and host, with the last probe", Args: []string{"route", "ls"}},
 	{Group: "routes", Label: "Check routes now", Hint: "probe every route through its instance", Args: []string{"route", "check"}},
 	{Group: "routes", Label: "Edit a route", Hint: "the wizard again, filled in", Args: []string{"route", "edit"}},
+	{Group: "routes", Label: "www of a site", Hint: "serve www.<host>, redirect it to <host>, or turn it off", Args: []string{"route", "www"}},
 	{Group: "routes", Label: "Disable a route", Hint: "stop serving it, keep it in state", Args: []string{"route", "disable"}},
 	{Group: "routes", Label: "Enable a route", Hint: "serve a disabled route again", Args: []string{"route", "enable"}},
 	{Group: "routes", Label: "Remove a route", Hint: "shows what goes with it first", Args: []string{"route", "rm"}},

@@ -660,3 +660,26 @@ func TestStateSchema6DropsDNSAccounts(t *testing.T) {
 		}
 	}
 }
+
+func TestWWWModes(t *testing.T) {
+	r := Route{Host: "example.com"}
+	for _, c := range []struct {
+		in, mode string
+		names    int
+	}{{"serve", WWWServe, 2}, {"redirect", WWWToApex, 2}, {"off", WWWOff, 1}, {"on", WWWServe, 2}, {"none", WWWOff, 1}} {
+		mode, err := ParseWWW(c.in)
+		if err != nil || mode != c.mode {
+			t.Fatalf("ParseWWW(%q) = %q, %v", c.in, mode, err)
+		}
+		r.SetWWW(mode)
+		if r.WWWMode() != c.mode || len(r.Names()) != c.names {
+			t.Errorf("%s: mode %s, names %v", c.in, r.WWWMode(), r.Names())
+		}
+	}
+	if r.WWW || r.WWWRedirect {
+		t.Errorf("off clears both fields: %+v", r)
+	}
+	if _, err := ParseWWW("maybe"); err == nil {
+		t.Error("ParseWWW accepts only serve, redirect, off")
+	}
+}

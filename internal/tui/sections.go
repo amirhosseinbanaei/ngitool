@@ -581,7 +581,10 @@ func (m Model) routeDetail(r Route, w int) []string {
 		dns = "Cloudflare, DNS only" + st.muted.S(" (grey cloud)")
 	}
 	out = m.grid(out, w, "DNS", dns, false)
-	if r.WWW {
+	switch {
+	case r.WWW && r.WWWRedirect:
+		out = m.grid(out, w, "www", "www."+r.Host+st.muted.S(" redirects to "+r.Host), false)
+	case r.WWW:
 		out = m.grid(out, w, "Also", "www."+r.Host, false)
 	}
 	if r.App != "" {

@@ -119,6 +119,10 @@ func TestGolden(t *testing.T) {
 		{name: "simple-host", pools: []model.Pool{pool("app", model.RoundRobin, web)}, routes: []model.Route{route("app.example.com", "", "app")}},
 		{name: "apex-www", pools: []model.Pool{pool("site", model.RoundRobin, web)},
 			routes: []model.Route{withR(tlsRoute("example.com", "", "site", model.HTTPRedirect), func(r *model.Route) { r.WWW = true })}},
+		{name: "apex-www-redirect", pools: []model.Pool{pool("site", model.RoundRobin, web)},
+			routes: []model.Route{withR(tlsRoute("example.com", "", "site", model.HTTPRedirect), func(r *model.Route) { r.SetWWW(model.WWWToApex) })}},
+		{name: "apex-www-redirect-http", pools: []model.Pool{pool("site", model.RoundRobin, web)},
+			routes: []model.Route{withR(route("example.com", "", "site"), func(r *model.Route) { r.SetWWW(model.WWWToApex) })}},
 		{name: "path-strip-and-keep", pools: []model.Pool{pool("api", model.RoundRobin, web), pool("admin", model.RoundRobin, "container:web-2:8080")},
 			routes: []model.Route{
 				withR(route("app.example.com", "/api", "api"), func(r *model.Route) { r.Options.StripPrefix = true }),

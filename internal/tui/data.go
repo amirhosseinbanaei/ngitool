@@ -85,23 +85,25 @@ type Member struct {
 
 // Route is a host or host/path NgiTool serves.
 type Route struct {
-	ID       string    `json:"id"`
-	Host     string    `json:"host"`
-	Path     string    `json:"path,omitempty"`
-	Instance string    `json:"instance"`
-	Pool     string    `json:"pool"`
-	Target   string    `json:"target"` // the pool in one phrase: "app/web:3000", "3 members"
-	Method   string    `json:"method,omitempty"`
-	Enabled  bool      `json:"enabled"`
-	WWW      bool      `json:"www,omitempty"`
-	HTTP     string    `json:"http,omitempty"` // redirect or serve on :80
-	Cert     string    `json:"cert,omitempty"` // "" is plain HTTP
-	DNS      string    `json:"dns,omitempty"`  // proxied, dns-only, skip
-	App      string    `json:"app,omitempty"`
-	Config   string    `json:"config,omitempty"` // the rendered file on this machine
-	Health   Health    `json:"health"`
-	Members  []Member  `json:"members,omitempty"`
-	Problems []Problem `json:"problems,omitempty"`
+	ID       string `json:"id"`
+	Host     string `json:"host"`
+	Path     string `json:"path,omitempty"`
+	Instance string `json:"instance"`
+	Pool     string `json:"pool"`
+	Target   string `json:"target"` // the pool in one phrase: "app/web:3000", "3 members"
+	Method   string `json:"method,omitempty"`
+	Enabled  bool   `json:"enabled"`
+	WWW      bool   `json:"www,omitempty"`
+	// WWWRedirect: www.<host> only redirects to the host.
+	WWWRedirect bool      `json:"wwwRedirect,omitempty"`
+	HTTP        string    `json:"http,omitempty"` // redirect or serve on :80
+	Cert        string    `json:"cert,omitempty"` // "" is plain HTTP
+	DNS         string    `json:"dns,omitempty"`  // proxied, dns-only, skip
+	App         string    `json:"app,omitempty"`
+	Config      string    `json:"config,omitempty"` // the rendered file on this machine
+	Health      Health    `json:"health"`
+	Members     []Member  `json:"members,omitempty"`
+	Problems    []Problem `json:"problems,omitempty"`
 }
 
 // Service is one compose service (or container) of an app or the edge stack.
